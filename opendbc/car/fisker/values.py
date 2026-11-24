@@ -256,10 +256,12 @@ STEER_THRESHOLD = 0.5  # Nm — driver torque to count as "hands on" (steeringPr
 # steer). Tunable. On-vehicle 2026-10-26 the EPS's own intervention detector only trips at
 # ~6.5 Nm, which is a lot of effort and lets the EPS fight up to that point before releasing
 # all at once (the wheel "jump"). Driver torque (EPS_DrvrSteerTq) reads ~0.0-0.3 Nm hands-off,
-# so 3.0 Nm sits well clear of the floor while being < half the EPS trip: easier override, and
-# yielding early means little stored-up fight to release. Raise it if it ever yields on its
-# own (e.g. a sharp curve); lower it for an even lighter override.
-OVERRIDE_STEER_TORQUE = 3.0  # Nm
+# so 2.0 Nm sits well clear of the floor while being < a third of the EPS trip: easier override,
+# and yielding early means little stored-up fight to release. Was 3.0 until 2026-11-23: in angle
+# mode the wheel doesn't give at all below the trip, and a driver who steers with hands on held
+# 1.5-2.5 Nm for 1-2 s against it before breaking free, which felt very heavy. Hands-off steering
+# never held over 1.5 Nm for the trip time. Card overrides it live from FiskerOverrideTorque.
+OVERRIDE_STEER_TORQUE = 2.0  # Nm
 # ...held for OVERRIDE_TRIP_FRAMES in a row (~100 Hz). A bump jolts the column past 3 Nm for
 # 10-80 ms (2026-11-02: at least 6 times, each dropping steering for 0.7-2.3 s and two leading to
 # an LKAS fault on the way back in); a real grab held it 250 ms or more. The EPS's own ~6.5 Nm
