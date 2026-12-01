@@ -478,6 +478,8 @@ class CarController(CarControllerBase):
     # mads.active only lights up when MADS is actually commanding steering, which
     # is the only time we have any business TXing on 0x1D0/0x1C0.
     mads_active = bool(CC_SP.mads.active) if CC_SP is not None else False
+    # For carstate's East-at-a-stop "steering off": includes paused, which is still steering on to the driver
+    CS.mads_enabled = bool(CC_SP.mads.enabled) if CC_SP is not None else False
     engaged = (CS.out.cruiseState.enabled or mads_active) and secoc_ok
     lat_engaged = mads_active and secoc_ok
     # Phone remote-control substitution: swap the planner's commanded angle for

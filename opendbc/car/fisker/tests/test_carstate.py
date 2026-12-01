@@ -212,6 +212,30 @@ class TestCarstate(unittest.TestCase):
     assert events == [(btype, True), (btype, False)]
     assert CS._mads_arm_from_east
 
+  @parameterized("mads_enabled,speed_kph,expected,armed", [
+    (True, 0.0, "lkas", False),       # stopped, ACC dropped by the brake, steering on: East turns steering off
+    (False, 0.0, "mainCruise", True),  # steering already off: unchanged, never engages anything new
+    (True, 30.0, "mainCruise", True),  # moving: unchanged, East asks the car for ACC
+  ])
+  def test_east_at_a_stop_turns_steering_off(self, mads_enabled, speed_kph, expected, armed):
+    CS, parsers, packer = make_carstate()
+    CS._set_mads_arm(True)
+    CS.mads_enabled = mads_enabled
+    standby = packer.make_can_msg("ADAS_0x313", CANBUS.cam, {"ADAS_Sts_ACC_ICC": 2})
+    speed = packer.make_can_msg("ESP_0x318", CANBUS.pt, {"ESP_VehSpd": speed_kph})
+
+    events = []
+    for v in (0, 0, 1, 1, 0):
+      msg = packer.make_can_msg("MFS_0x514", CANBUS.pt, {"MFS_RiBtnEast": v})
+      for cp in parsers.values():
+        cp.update([(0, [msg, standby, speed])])
+      ret, _ = CS.update(parsers)
+      events += [(e.type, e.pressed) for e in ret.buttonEvents]
+
+    btype = getattr(structs.CarState.ButtonEvent.Type, expected)
+    assert events == [(btype, True), (btype, False)]
+    assert CS._mads_arm_from_east == armed
+
   def test_cancel_failure_blip_is_not_a_fault(self):
     # North (cancel) while ACC is active: 3 -> 8 -> 10 for one or two 0x313 frames -> 2.
     # Seen on every cancel on-vehicle; it must not raise accFaulted or drop available (MADS).

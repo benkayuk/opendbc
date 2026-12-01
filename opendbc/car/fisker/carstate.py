@@ -60,6 +60,11 @@ def get_new_frames(cp: CANParser, msg: str) -> list[dict[str, float]]:
   return [{sig: vals[i] for sig, vals in sigs.items()} for i in range(n_frames)]
 
 
+# Below this speed (about 2 km/h) East with ACC off and steering on turns steering off rather than asking
+# the car for ACC, which it won't engage at a stop anyway.
+EAST_OFF_MAX_SPEED = 0.5  # m/s
+
+
 def _is_pressed(sig: str, cur: int) -> bool:
   if sig == "MFS_RiBtnSouth":
     return cur == 2
@@ -290,6 +295,8 @@ class CarState(CarStateBase):
     # error so test_car_interfaces still passes.
     self._mads_arm_from_east = False
     self._east_toggle = False         # the current East press started with cruise engaged: MADS toggle
+    self._east_off = False            # the current East press started stopped with ACC off and steering on
+    self.mads_enabled = False         # set by carcontroller from CC_SP.mads.enabled (one update behind)
     self._params = None               # lazily constructed on first write
     self._prev_cc_state = 0           # tracks ADAS_Sts_ACC_ICC for cruise→Off reset edge
     self._acc_failure_frames = 0      # consecutive updates with ACC in a Failure state (9/10)
@@ -604,6 +611,11 @@ class CarState(CarStateBase):
     #     with steering on, sunnypilot turns it off and panda forwards the press to the ADAS as
     #     North, which cancels ACC (fisker_east_to_cancel in the safety mode). The car itself
     #     ignores East while ACC is engaged. Decided once, at the press's start.
+    #   * RiBtnEast rising when stopped (below EAST_OFF_MAX_SPEED) with ACC not engaged but steering
+    #     still on (e.g. braked to a stop, which drops ACC) → also the MADS button, so it turns
+    #     steering off; the car ignores East there. It disarms MADS too, so resuming ACC with the
+    #     roller doesn't bring steering back. With steering off it stays mainCruise as before, so
+    #     East never engages anything new at a stop.
     # The resulting state is written to the FiskerMadsArmed param so sunnypilot MADS
     # (openpilot/sunnypilot/mads/mads.py:block_unified_engagement_mode) can read it.
     # Writes are gated on actual value changes to keep disk I/O at a handful per drive.
@@ -616,12 +628,16 @@ class CarState(CarStateBase):
       pressed_prev = _is_pressed(sig, prev)
       rising = pressed_now and not pressed_prev
       if rising and sig == "MFS_RiBtnEast":
-        self._east_toggle = ret.cruiseState.enabled
+        self._east_off = not ret.cruiseState.enabled and self.mads_enabled and ret.vEgo < EAST_OFF_MAX_SPEED
+        self._east_toggle = ret.cruiseState.enabled or self._east_off
       if sig == "MFS_RiBtnEast" and self._east_toggle:
         btype = ButtonType.lkas
       if rising:
         button_events.append(structs.CarState.ButtonEvent(pressed=True, type=btype))
-        if sig == "MFS_RiBtnEast" and not self._mads_arm_from_east:
+        if sig == "MFS_RiBtnEast" and self._east_off:
+          if self._mads_arm_from_east:
+            self._set_mads_arm(False)
+        elif sig == "MFS_RiBtnEast" and not self._mads_arm_from_east:
           self._set_mads_arm(True)
         elif sig == "MFS_RiBtnNorth" and self._mads_arm_from_east:
           self._set_mads_arm(False)
@@ -629,6 +645,7 @@ class CarState(CarStateBase):
         button_events.append(structs.CarState.ButtonEvent(pressed=False, type=btype))
         if sig == "MFS_RiBtnEast":
           self._east_toggle = False
+          self._east_off = False
       self._prev_button_state[sig] = cur
     ret.buttonEvents = button_events
 
