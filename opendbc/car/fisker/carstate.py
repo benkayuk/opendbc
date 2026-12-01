@@ -60,9 +60,10 @@ def get_new_frames(cp: CANParser, msg: str) -> list[dict[str, float]]:
   return [{sig: vals[i] for sig, vals in sigs.items()} for i in range(n_frames)]
 
 
-# Below this speed (about 2 km/h) East with ACC off and steering on turns steering off rather than asking
-# the car for ACC, which it won't engage at a stop anyway.
-EAST_OFF_MAX_SPEED = 0.5  # m/s
+# The ADAS won't engage ACC from a stop or a crawl: on route 00000028 East at 2.2 km/h and North at
+# 0 and 4.2 km/h did nothing, while North at 12.7 and East at 10.4 km/h engaged. Below this speed, with
+# ACC not engaged, East is the steering toggle instead of a request the car would ignore.
+EAST_SLOW_MAX_SPEED = 4.0 * CV.KPH_TO_MS
 
 
 def _is_pressed(sig: str, cur: int) -> bool:
@@ -295,7 +296,7 @@ class CarState(CarStateBase):
     # error so test_car_interfaces still passes.
     self._mads_arm_from_east = False
     self._east_toggle = False         # the current East press started with cruise engaged: MADS toggle
-    self._east_off = False            # the current East press started stopped with ACC off and steering on
+    self._east_slow = False           # the current East press started below EAST_SLOW_MAX_SPEED with ACC not engaged
     self.mads_enabled = False         # set by carcontroller from CC_SP.mads.enabled (one update behind)
     self._params = None               # lazily constructed on first write
     self._prev_cc_state = 0           # tracks ADAS_Sts_ACC_ICC for cruise→Off reset edge
@@ -611,11 +612,11 @@ class CarState(CarStateBase):
     #     with steering on, sunnypilot turns it off and panda forwards the press to the ADAS as
     #     North, which cancels ACC (fisker_east_to_cancel in the safety mode). The car itself
     #     ignores East while ACC is engaged. Decided once, at the press's start.
-    #   * RiBtnEast rising when stopped (below EAST_OFF_MAX_SPEED) with ACC not engaged but steering
-    #     still on (e.g. braked to a stop, which drops ACC) → also the MADS button, so it turns
-    #     steering off; the car ignores East there. It disarms MADS too, so resuming ACC with the
-    #     roller doesn't bring steering back. With steering off it stays mainCruise as before, so
-    #     East never engages anything new at a stop.
+    #   * RiBtnEast rising when stopped or crawling (below EAST_SLOW_MAX_SPEED) with ACC not engaged
+    #     → also the MADS button, since the car won't engage ACC there: it turns steering on, or off
+    #     (e.g. after braking to a stop, which drops ACC but leaves steering on). Turning it off
+    #     disarms MADS, so resuming ACC with the roller doesn't bring steering back; turning it on
+    #     arms it. ACC still needs East or North once moving.
     # The resulting state is written to the FiskerMadsArmed param so sunnypilot MADS
     # (openpilot/sunnypilot/mads/mads.py:block_unified_engagement_mode) can read it.
     # Writes are gated on actual value changes to keep disk I/O at a handful per drive.
@@ -628,15 +629,15 @@ class CarState(CarStateBase):
       pressed_prev = _is_pressed(sig, prev)
       rising = pressed_now and not pressed_prev
       if rising and sig == "MFS_RiBtnEast":
-        self._east_off = not ret.cruiseState.enabled and self.mads_enabled and ret.vEgo < EAST_OFF_MAX_SPEED
-        self._east_toggle = ret.cruiseState.enabled or self._east_off
+        self._east_slow = not ret.cruiseState.enabled and ret.vEgo < EAST_SLOW_MAX_SPEED
+        self._east_toggle = ret.cruiseState.enabled or self._east_slow
       if sig == "MFS_RiBtnEast" and self._east_toggle:
         btype = ButtonType.lkas
       if rising:
         button_events.append(structs.CarState.ButtonEvent(pressed=True, type=btype))
-        if sig == "MFS_RiBtnEast" and self._east_off:
-          if self._mads_arm_from_east:
-            self._set_mads_arm(False)
+        if sig == "MFS_RiBtnEast" and self._east_slow:
+          if self._mads_arm_from_east == self.mads_enabled:
+            self._set_mads_arm(not self.mads_enabled)
         elif sig == "MFS_RiBtnEast" and not self._mads_arm_from_east:
           self._set_mads_arm(True)
         elif sig == "MFS_RiBtnNorth" and self._mads_arm_from_east:
@@ -645,7 +646,7 @@ class CarState(CarStateBase):
         button_events.append(structs.CarState.ButtonEvent(pressed=False, type=btype))
         if sig == "MFS_RiBtnEast":
           self._east_toggle = False
-          self._east_off = False
+          self._east_slow = False
       self._prev_button_state[sig] = cur
     ret.buttonEvents = button_events
 

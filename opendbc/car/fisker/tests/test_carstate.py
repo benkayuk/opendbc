@@ -199,12 +199,13 @@ class TestCarstate(unittest.TestCase):
     CS, parsers, packer = make_carstate()
     acc = packer.make_can_msg("ADAS_0x313", CANBUS.cam, {"ADAS_Sts_ACC_ICC": acc_state})
     standby = packer.make_can_msg("ADAS_0x313", CANBUS.cam, {"ADAS_Sts_ACC_ICC": 2})
+    speed = packer.make_can_msg("ESP_0x318", CANBUS.pt, {"ESP_VehSpd": 50.0})  # moving: East at a stop is the steering toggle
 
     events = []
     for v, state in ((0, acc), (1, acc), (1, standby), (0, standby)):
       msg = packer.make_can_msg("MFS_0x514", CANBUS.pt, {"MFS_RiBtnEast": v})
       for cp in parsers.values():
-        cp.update([(0, [msg, state])])
+        cp.update([(0, [msg, state, speed])])
       ret, _ = CS.update(parsers)
       events += [(e.type, e.pressed) for e in ret.buttonEvents]
 
@@ -213,13 +214,14 @@ class TestCarstate(unittest.TestCase):
     assert CS._mads_arm_from_east
 
   @parameterized("mads_enabled,speed_kph,expected,armed", [
-    (True, 0.0, "lkas", False),       # stopped, ACC dropped by the brake, steering on: East turns steering off
-    (False, 0.0, "mainCruise", True),  # steering already off: unchanged, never engages anything new
+    (True, 0.0, "lkas", False),        # stopped, ACC dropped by the brake, steering on: East turns steering off
+    (False, 0.0, "lkas", True),        # stopped, steering off: East turns it on (the car won't engage ACC here)
     (True, 30.0, "mainCruise", True),  # moving: unchanged, East asks the car for ACC
+    (False, 30.0, "mainCruise", True),
   ])
-  def test_east_at_a_stop_turns_steering_off(self, mads_enabled, speed_kph, expected, armed):
+  def test_east_at_a_stop_toggles_steering(self, mads_enabled, speed_kph, expected, armed):
     CS, parsers, packer = make_carstate()
-    CS._set_mads_arm(True)
+    CS._set_mads_arm(mads_enabled)
     CS.mads_enabled = mads_enabled
     standby = packer.make_can_msg("ADAS_0x313", CANBUS.cam, {"ADAS_Sts_ACC_ICC": 2})
     speed = packer.make_can_msg("ESP_0x318", CANBUS.pt, {"ESP_VehSpd": speed_kph})
