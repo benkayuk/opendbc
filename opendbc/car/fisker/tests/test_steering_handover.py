@@ -10,9 +10,10 @@ from opendbc.car.fisker.carcontroller import (CarController, LAT_CANDIDATE_ADDR,
 from opendbc.car.fisker.carstate import CarState
 from opendbc.car.fisker.interface import CarInterface
 from opendbc.car.fisker.values import (ANGLE_OVERRIDE_DEG, ANGLE_OVERRIDE_HANDS_OFF_FRAMES, ANGLE_OVERRIDE_RELEASE_DEG, CANBUS, CAR,
-                                        DBC, OVERRIDE_RELEASE_FRAMES, OVERRIDE_RELEASE_TORQUE,
-                                        OVERRIDE_STEER_TORQUE, OVERRIDE_TRIP_FRAMES, STEER_BIAS_MAX,
-                                        STEER_BIAS_MIN_SPEED)
+                                        DBC, HOD_STALE, OVERRIDE_HANDS_OFF_TORQUE, OVERRIDE_HANDS_OFF_TRIP_FRAMES,
+                                        OVERRIDE_RELEASE_FRAMES, OVERRIDE_RELEASE_TORQUE,
+                                        OVERRIDE_STEER_TORQUE, OVERRIDE_TRIP_FRAMES, RELEASE_RAMP_FRAMES, STEER_BIAS_MAX,
+                                        STEER_BIAS_MIN_SPEED, STEER_GIVE_DEADBAND, STEER_GIVE_MAX)
 from opendbc.car.lateral import apply_std_steer_angle_limits
 from opendbc.car.fisker.values import CarControllerParams
 from opendbc.testing import parameterized
@@ -323,6 +324,122 @@ class TestSteeringHandover(unittest.TestCase):
     for _ in range(OVERRIDE_TRIP_FRAMES + 2):
       assert not intervening(6.0)
     assert intervening(6.0, detd=1)
+
+  def _takeover_feed(self):
+    """Feeds 0x1C4 driver torque at 100 Hz, and the hands-on sensor (0x387) at 5 Hz when hod is given."""
+    cp, sp, cs = _make_car()
+    parsers = cs.get_can_parsers(cp, sp)
+    packer = CANPacker(DBC[CAR.FISKER_OCEAN][Bus.pt])
+    clock = {'ns': 10**9, 'hod_ns': 0}
+
+    def intervening(nm, hod=None):
+      clock['ns'] += 10**7
+      frames = [packer.make_can_msg('EPS_0x1C4', CANBUS.pt, {
+        'EPS_DrvrSteerTq': abs(nm), 'EPS_DrvrSteerTqDir': 1 if nm < 0 else 0, 'EPS_DrvrIntvSteerWhlVld': 1})]
+      if hod is not None and clock['ns'] - clock['hod_ns'] >= 2 * 10**8:
+        frames.append(packer.make_can_msg('HOD_LINADAS_A_01', CANBUS.pt, {'HOD_Detection': hod}))
+        clock['hod_ns'] = clock['ns']
+      for parser in parsers.values():
+        parser.update([(clock['ns'], frames)])
+      cs.update(parsers)
+      return cs.driver_intervening
+    return cs, intervening
+
+  def test_hands_off_sensor_needs_more_torque(self):
+    # The capacitive sensor sure the hands are off: a bump's torque through the column mustn't take over
+    # at the normal threshold, only at OVERRIDE_HANDS_OFF_TORQUE held for OVERRIDE_HANDS_OFF_TRIP_FRAMES.
+    cs, intervening = self._takeover_feed()
+    for _ in range(50):
+      intervening(0.0, hod=2)
+    assert cs.hands_off_wheel and not cs.hands_on_wheel
+    for _ in range(3 * OVERRIDE_HANDS_OFF_TRIP_FRAMES):
+      assert not intervening(OVERRIDE_HANDS_OFF_TORQUE - 0.3, hod=2)
+    for _ in range(OVERRIDE_HANDS_OFF_TRIP_FRAMES - 1):
+      assert not intervening(OVERRIDE_HANDS_OFF_TORQUE + 0.3, hod=2)
+    assert intervening(OVERRIDE_HANDS_OFF_TORQUE + 0.3, hod=2)
+
+  def test_late_hands_on_reading_trips_at_once(self):
+    # A real grab lands before the sensor reports it: once it does, the push already held counts.
+    cs, intervening = self._takeover_feed()
+    for _ in range(50):
+      intervening(0.0, hod=2)
+    for _ in range(OVERRIDE_TRIP_FRAMES + 5):
+      assert not intervening(OVERRIDE_STEER_TORQUE + 0.3, hod=2)
+    for _ in range(20):
+      if intervening(OVERRIDE_STEER_TORQUE + 0.3, hod=1):
+        break
+    assert cs.hands_on_wheel and cs.driver_intervening
+
+  @parameterized('hod', [1, 0, 3, None])
+  def test_normal_takeover_unless_sensor_sure_hands_off(self, hod):
+    # Hands on, sensor unavailable / error, or no sensor frames at all: today's torque takeover.
+    cs, intervening = self._takeover_feed()
+    for _ in range(50):
+      intervening(0.0, hod=hod)
+    assert not cs.hands_off_wheel
+    for _ in range(OVERRIDE_TRIP_FRAMES - 1):
+      assert not intervening(OVERRIDE_STEER_TORQUE + 0.3, hod=hod)
+    assert intervening(OVERRIDE_STEER_TORQUE + 0.3, hod=hod)
+
+  def test_stale_hands_off_reading_ignored(self):
+    cs, intervening = self._takeover_feed()
+    for _ in range(50):
+      intervening(0.0, hod=2)
+    for _ in range(round(HOD_STALE * 100) + 1):
+      intervening(0.0)                     # the sensor stops sending
+    assert not cs.hands_off_wheel and not cs.hands_on_wheel
+    for _ in range(OVERRIDE_TRIP_FRAMES - 1):
+      intervening(OVERRIDE_STEER_TORQUE + 0.3)
+    assert intervening(OVERRIDE_STEER_TORQUE + 0.3)
+
+  @parameterized('torque', [1.8, -1.8])
+  def test_wheel_gives_under_hands_on_push(self, torque):
+    controller, cs, cc, cc_sp = _steering_session(0.0, 0.0)
+    cs.hands_on_wheel = True
+    cs.out.steeringTorque = torque
+    for _ in range(100):                   # 1 s of push under the takeover torque
+      _, frames = controller.update(cc.as_reader(), cc_sp, cs, 0)
+      cs.out.steeringAngleDeg = candidate_angle(frames)
+    sent = candidate_angle(frames)
+    assert 4.0 < abs(sent) <= STEER_GIVE_MAX + 0.1 and np.sign(sent) == np.sign(torque)
+    cs.out.steeringTorque = 0.0            # let go: back to the planned path
+    for _ in range(600):
+      _, frames = controller.update(cc.as_reader(), cc_sp, cs, 0)
+    assert abs(candidate_angle(frames)) < 0.2
+
+  @parameterized('hands_on, torque', [(False, 1.8), (True, STEER_GIVE_DEADBAND - 0.1)])
+  def test_no_give_without_hands_or_under_deadband(self, hands_on, torque):
+    controller, cs, cc, cc_sp = _steering_session(0.0, 0.0)
+    cs.hands_on_wheel = hands_on
+    cs.out.steeringTorque = torque
+    for _ in range(100):
+      _, frames = controller.update(cc.as_reader(), cc_sp, cs, 0)
+    assert controller.steer_give == 0.0 and abs(candidate_angle(frames)) < 0.1
+
+  def test_torque_takeover_ramps_release(self):
+    # The request stays on while the command walks onto the wheel, then drops.
+    controller, cs, cc, cc_sp = _steering_session(0.0, 0.0)
+    controller.update(cc.as_reader(), cc_sp, cs, 0)
+    cs.out.steeringAngleDeg = 3.0          # the driver has pushed the wheel 3 deg off the command
+    cs.driver_intervening = True
+    reqs, angles = [], []
+    for _ in range(RELEASE_RAMP_FRAMES + 3):
+      _, frames = controller.update(cc.as_reader(), cc_sp, cs, 0)
+      messages = {addr: data for addr, data, bus in frames if bus == CANBUS.pt}
+      reqs.append((messages[0x1C0][3] >> 6) & 3)
+      angles.append(candidate_angle(frames))
+    assert reqs[:RELEASE_RAMP_FRAMES] == [1] * RELEASE_RAMP_FRAMES and reqs[-1] == 0
+    assert all(b >= a for a, b in zip(angles, angles[1:], strict=False))   # no step back
+    assert angles[0] < 0.5 and abs(angles[RELEASE_RAMP_FRAMES - 1] - 3.0) < 0.07
+    assert cs.steering_yielded
+
+  def test_eps_release_not_ramped(self):
+    controller, cs, cc, cc_sp = _steering_session(0.0, 0.0)
+    controller.update(cc.as_reader(), cc_sp, cs, 0)
+    cs.driver_intervening = cs.eps_driver_intervening = True
+    _, frames = controller.update(cc.as_reader(), cc_sp, cs, 0)
+    messages = {addr: data for addr, data, bus in frames if bus == CANBUS.pt}
+    assert (messages[0x1C0][3] >> 6) & 3 == 0
 
   def test_standstill_pauses_lateral(self):
     car = _make_car()

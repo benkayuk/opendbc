@@ -232,6 +232,14 @@ BO_ 464 ADAS_0x1D0: 8 ADAS
  SG_ ADAS_1D0_SSecOC_MAC_Byte1 : 55|8@0+ (1,0) [0|255] ""  GW
  SG_ ADAS_1D0_SSecOC_MAC_Byte2 : 63|8@0+ (1,0) [0|255] ""  GW
 
+BO_ 903 HOD_LINADAS_A_01: 8 GW
+ SG_ CRC_HOD_LINADAS_A_01 : 7|8@0+ (1,0) [0|255] ""  ADAS
+ SG_ CLK_HOD_LINADAS_A_01 : 11|4@0+ (1,0) [0|15] ""  ADAS
+ SG_ HOD_Detection : 13|2@0+ (1,0) [0|3] ""  ADAS
+ SG_ HOD_ModeStatus : 19|4@0+ (1,0) [0|15] ""  ADAS
+ SG_ HOD_Error : 61|4@0+ (1,0) [0|15] ""  ADAS
+ SG_ HOD_Response_Error : 63|1@0+ (1,0) [0|1] ""  ADAS
+
 BO_ 532 VCU_0x214: 16 GW
  SG_ VCU_214_234_CheckSum : 7|8@0+ (1,0) [0|255] ""  ADAS,FCM,PKC
  SG_ VCU_214_234_AliveCounter : 11|4@0+ (1,0) [0|14] ""  ADAS,FCM,PKC
@@ -3268,6 +3276,7 @@ VAL_ 450 EPS_AdasLatCtrlStsVld 0 "Initializing" 1 "Valid" 2 "Active" 3 "Reserved
 VAL_ 450 EPS_AsscMotCrtTq 255 "Invalid" ;
 VAL_ 452 EPS_DrvrSteerTqDir 0 "Postive_counterclockwise" 1 "Negative_clockwise" 2 "No_direction" 3 "Invalid" ;
 VAL_ 452 EPS_DrvrSteerTqVld 0 "Initializing" 1 "Valid" 2 "Invalid" 3 "Reserved" ;
+VAL_ 903 HOD_Detection 0 "Unavailable" 1 "Hands-on_detected" 2 "Hands-off_detected" 3 "Error" ;
 VAL_ 452 EPS_DrvrSteerTq 4095 "Invalid" ;
 VAL_ 452 EPS_OTARdy_Fb 0 "Initial" 1 "Ready" 2 "Not_Ready" 3 "Invalid" ;
 VAL_ 452 EPS_DrvrIntvSteerWhlDetd 0 "False_Unintervened" 1 "True_intervention" ;

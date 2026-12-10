@@ -14,11 +14,12 @@ from opendbc.car.fisker.stop_assist import StopAssist
 from opendbc.car.fisker.values import (ANGLE_OVERRIDE_AUTO_RELEASE_MAX, ANGLE_OVERRIDE_DEG, ANGLE_OVERRIDE_HANDS_OFF_FRAMES,
                                         ANGLE_OVERRIDE_RELEASE_DEG, ANGLE_OVERRIDE_WINDOW,
                                         CarControllerParams, ICC_0x35B_OVERRIDES, OVERRIDE_RELEASE_TORQUE,
-                                        SETTLE_ANGLE_STEP, SETTLE_MAX_TICKS, SPOOF_ADOPT_TIMEOUT_FRAMES, SPOOF_RETRY_FRAMES,
+                                        RELEASE_RAMP_FRAMES, SETTLE_ANGLE_STEP, SETTLE_MAX_TICKS, SPOOF_ADOPT_TIMEOUT_FRAMES, SPOOF_RETRY_FRAMES,
                                         STANDSTILL_PAUSE_SPEED,
                                         STEER_BIAS_GAIN, STEER_BIAS_MAX, STEER_BIAS_MAX_ANGLE,
                                         STEER_BIAS_MAX_ERROR, STEER_BIAS_MAX_RATE, STEER_BIAS_MIN_SPEED,
-                                        STEER_BIAS_RATE_WINDOW, STEER_BIAS_SETTLE_TICKS)
+                                        STEER_BIAS_RATE_WINDOW, STEER_BIAS_SETTLE_TICKS, STEER_GIVE_DEADBAND,
+                                        STEER_GIVE_DECAY, STEER_GIVE_MAX, STEER_GIVE_RATE)
 from opendbc.sunnypilot.car.fisker.values_ext import FiskerFlagsSP
 
 
@@ -229,6 +230,8 @@ class CarController(CarControllerBase):
     self._prev_steer_angle = 0.0        # for the settle angle-rate check
     self._angle_override_latch = False  # measured wheel diverged far from command -> driver steering
     self._torque_yield = False          # driver took over by torque; held until we're steering again
+    self.steer_give = 0.0               # deg added to the command toward the driver's push (hands on)
+    self._release_ramp = 0              # ticks left fading the EPS out after a torque takeover
     self._sent_angles = deque(maxlen=ANGLE_OVERRIDE_WINDOW)  # angles sent on the last lateral TX ticks
     self._hands_off_frames = 0          # ticks with the driver's hands off and the wheel steady
 
@@ -524,6 +527,30 @@ class CarController(CarControllerBase):
     lat_active = (CC.latActive and secoc_ok and not CS.driver_intervening
                   and not standstill_pause and not self._angle_override_latch)
 
+    # Release ramp: a torque takeover keeps the angle request on for RELEASE_RAMP_FRAMES while the
+    # command walks onto the measured wheel, so the EPS's holding force fades rather than vanishing
+    # in one frame and throwing the wheel the way the driver was pushing. Not for the EPS's own
+    # ~6.5 Nm release (it has already let go), the angle-divergence yield, or a stop.
+    torque_takeover = CS.driver_intervening and not CS.eps_driver_intervening
+    if torque_takeover and self.was_lat_active_prev:
+      self._release_ramp = RELEASE_RAMP_FRAMES
+    if not (torque_takeover and CC.latActive and secoc_ok) or standstill_pause or self._angle_override_latch:
+      self._release_ramp = 0
+    releasing = self._release_ramp > 0
+
+    # Steering give: with hands on the wheel (capacitive sensor), torque past the deadband moves the
+    # command the way the driver pushes, so the wheel yields under the hand before the takeover trips.
+    # Fades back to the planned path once the push eases; dropped whenever we aren't steering (the
+    # resume re-grabs from the measured wheel anyway).
+    steer_torque = CS.out.steeringTorque
+    if not lat_active:
+      self.steer_give = 0.0
+    elif CS.hands_on_wheel and not self._remote_active and abs(steer_torque) > STEER_GIVE_DEADBAND:
+      push = (abs(steer_torque) - STEER_GIVE_DEADBAND) * STEER_GIVE_RATE * DT_CTRL
+      self.steer_give = float(np.clip(self.steer_give + np.copysign(push, steer_torque), -STEER_GIVE_MAX, STEER_GIVE_MAX))
+    else:
+      self.steer_give *= 1.0 - DT_CTRL / STEER_GIVE_DECAY
+
     # Smooth re-entry after any pause (driver override release, or crossing the standstill
     # speed) while the session stays engaged: re-arm the engage delay so we don't snap. During
     # the hold apply_angle_last re-seeds to the live wheel angle (see handoff seeding below)
@@ -556,10 +583,17 @@ class CarController(CarControllerBase):
     # control, so Panda's rate check keeps accepting the frames; with neither permission
     # it carries the measured angle as the heartbeat.
     # The learned tracking correction goes on the target, so the limiter still bounds the step.
+    # The give goes on the target too; while releasing, the target steps an equal share of the gap to the
+    # measured wheel each tick so it lands on the wheel as the ramp ends.
     self._learn_steer_bias(CS.out.steeringAngleDeg)
+    if releasing:
+      target = self.apply_angle_last + (CS.out.steeringAngleDeg - self.apply_angle_last) / self._release_ramp
+      self._release_ramp -= 1
+    else:
+      target = desired_angle_deg + self.steer_bias + self.steer_give
     self.apply_angle_last = apply_fisker_steer_angle_limits(
-      desired_angle_deg + self.steer_bias, self.apply_angle_last, CS.out.vEgoRaw,
-      CS.out.steeringAngleDeg, lat_active, engaged,
+      target, self.apply_angle_last, CS.out.vEgoRaw,
+      CS.out.steeringAngleDeg, lat_active or releasing, engaged,
     )
 
     # "We ARE OEM" counter continuation. All three counters (alive_1d0, alive_1c0,
@@ -771,7 +805,7 @@ class CarController(CarControllerBase):
       # the bits so Sts/Typ stay 1 while only Req follows lat_active keeps the
       # EPS in Active state right up to the moment we actually stop transmitting.
       lat_engaged_wire = lat_engaged or (self.lat_fade_remaining > 0)
-      lat_active_wire = lat_active and lat_engaged
+      lat_active_wire = (lat_active or releasing) and lat_engaged
       # 0x1D0: emit a WINDOW of candidates (0x5D0 on bus 1) instead of one direct 0x1D0.
       # Each candidate is a complete 0x1D0 frame stamped for a counter around OEM's CURRENT
       # value — so we continuously mirror OEM (the phase-aliasing that broke continuous-

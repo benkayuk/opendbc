@@ -9,6 +9,10 @@ from opendbc.car.fisker.values import (
   BUTTON_MAP,
   CANBUS,
   DBC,
+  HOD_HANDS_ON_HOLD,
+  HOD_STALE,
+  OVERRIDE_HANDS_OFF_TORQUE,
+  OVERRIDE_HANDS_OFF_TRIP_FRAMES,
   OVERRIDE_RELEASE_FRAMES,
   OVERRIDE_RELEASE_TORQUE,
   OVERRIDE_STEER_TORQUE,
@@ -282,6 +286,13 @@ class CarState(CarStateBase):
     self._torque_override_latch = False
     self._torque_override_release_frames = 0
     self._torque_override_trip_frames = 0
+    self._torque_override_trip_frames_hands_off = 0
+    # Hands-on wheel sensor (0x387): hands_on_wheel / hands_off_wheel are both False with no fresh reading
+    self.hands_on_wheel = False
+    self.hands_off_wheel = False
+    self._hod_last_on_nanos = 0
+    # The EPS's own intervention bit (~6.5 Nm), apart from our torque takeover
+    self.eps_driver_intervening = False
     # The takeover torque, set live by card from FiskerOverrideTorque (OceanScape's slider). inf hands the
     # takeover to the EPS's own ~6.5 Nm intervention bit alone.
     self.override_torque = OVERRIDE_STEER_TORQUE
@@ -313,6 +324,20 @@ class CarState(CarStateBase):
     self.route_turn = RouteTurnTracker()
     # Set by carcontroller while it has stopped steering and left the wheel to the driver
     self.steering_yielded = False
+
+  def _update_hands_on(self, cp_pt) -> None:
+    """Hands-on wheel sensor (HOD_LINADAS_A_01, ~5 Hz). Hands on is held HOD_HANDS_ON_HOLD after the last
+    hands-on frame (it flickers on a light grip); hands off needs a fresh hands-off frame and no hands on
+    within the hold. Unavailable, error, missing or stale frames leave both False."""
+    now = cp_pt.ts_nanos["EPS_0x1C4"]["EPS_DrvrSteerTq"]
+    hod_nanos = cp_pt.ts_nanos["HOD_LINADAS_A_01"]["HOD_Detection"]
+    fresh = hod_nanos > 0 and now - hod_nanos < HOD_STALE * 1e9
+    detection = int(cp_pt.vl["HOD_LINADAS_A_01"]["HOD_Detection"]) if fresh else 0
+    if detection == 1:
+      self._hod_last_on_nanos = hod_nanos
+    recent_on = self._hod_last_on_nanos > 0 and now - self._hod_last_on_nanos < HOD_HANDS_ON_HOLD * 1e9
+    self.hands_on_wheel = fresh and recent_on
+    self.hands_off_wheel = fresh and detection == 2 and not recent_on
 
   def _set_mads_arm(self, armed: bool) -> None:
     """Update the MADS-arm state + its Params sidechannel to sunnypilot MADS.
@@ -410,11 +435,22 @@ class CarState(CarStateBase):
     # bump's spike is shorter) and only release once torque has
     # stayed below OVERRIDE_RELEASE_TORQUE for OVERRIDE_RELEASE_FRAMES: a clean grab and a
     # clean release when the driver actually lets go.
+    #
+    # The capacitive hands-on sensor tightens this when it is sure the hands are off: a bump or road
+    # kick through the column then needs OVERRIDE_HANDS_OFF_TORQUE held for longer. Both counters run
+    # all the time, so a grab the sensor reports late trips the moment it does.
+    self._update_hands_on(cp_pt)
     tq = abs(ret.steeringTorque)
+    hands_off_torque = max(self.override_torque, OVERRIDE_HANDS_OFF_TORQUE)
+    self._torque_override_trip_frames_hands_off = self._torque_override_trip_frames_hands_off + 1 if tq > hands_off_torque else 0
     if tq > self.override_torque:
       self._torque_override_trip_frames += 1
       self._torque_override_release_frames = 0
-      if self._torque_override_trip_frames >= OVERRIDE_TRIP_FRAMES:
+      if self.hands_off_wheel:
+        trip = self._torque_override_trip_frames_hands_off >= OVERRIDE_HANDS_OFF_TRIP_FRAMES
+      else:
+        trip = self._torque_override_trip_frames >= OVERRIDE_TRIP_FRAMES
+      if trip:
         self._torque_override_latch = True
     elif self._torque_override_latch:
       if tq < OVERRIDE_RELEASE_TORQUE:
@@ -426,6 +462,7 @@ class CarState(CarStateBase):
     if tq <= self.override_torque:
       self._torque_override_trip_frames = 0
     torque_override = self._torque_override_latch
+    self.eps_driver_intervening = drvr_intv_vld and drvr_intv
     if drvr_intv_vld:
       self.driver_intervening = drvr_intv or torque_override
     else:
@@ -772,6 +809,8 @@ class CarState(CarStateBase):
       ("ICC_0x250", float('nan')),
       ("ICC_0x251", float('nan')),
       ("ICC_0x361", float('nan')),
+      # Hands-on wheel sensor (~5 Hz). Optional: without it the takeover is torque-only, as before.
+      ("HOD_LINADAS_A_01", float('nan')),
       ("GW_Syn_All", 2),    # SecOC sync (~3 Hz)
       # Gateway-mirrored body/HMI (also present on ADASBUS)
       ("VCU_0x214", 50),    # gear, accel pedal %, brake

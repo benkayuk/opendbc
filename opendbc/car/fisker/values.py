@@ -273,6 +273,34 @@ OVERRIDE_TRIP_FRAMES = 10      # ~0.1 s
 OVERRIDE_RELEASE_TORQUE = 0.5  # Nm — resume gate (above the ~0.3 Nm hands-off floor; tuned on-car)
 OVERRIDE_RELEASE_FRAMES = 25   # ~0.25 s
 
+# Hands-on wheel sensor (capacitive, HOD_LINADAS_A_01 0x387, ~5 Hz). It reports a grab 0.2-0.4 s after
+# the hand lands, so "hands on" is held for HOD_HANDS_ON_HOLD after the last hands-on frame, and a
+# frame older than HOD_STALE counts as no reading (today's torque-only takeover then applies).
+# With the sensor sure the hands are off, a takeover needs more: OVERRIDE_HANDS_OFF_TORQUE held for
+# OVERRIDE_HANDS_OFF_TRIP_FRAMES. Route 28 (2026-12-10): with hands off, column-torque spikes reached
+# 3.5 Nm but never stayed over 3 Nm for more than 10 ms, while every push held long enough to trip
+# was followed by the sensor reading hands on within 0.4 s. A grab the sensor hasn't seen yet still
+# trips at the normal torque as soon as it does, and the EPS's ~6.5 Nm bit always releases.
+HOD_HANDS_ON_HOLD = 0.5               # s
+HOD_STALE = 0.6                       # s
+OVERRIDE_HANDS_OFF_TORQUE = 3.0       # Nm
+OVERRIDE_HANDS_OFF_TRIP_FRAMES = 20   # ~0.2 s
+
+# Steering give: with hands on the wheel, torque past STEER_GIVE_DEADBAND moves the commanded angle
+# the way the driver pushes, STEER_GIVE_RATE deg/s per Nm over the deadband, so the wheel yields
+# under the hand instead of holding rigidly until the takeover trips. The offset fades back to the
+# planned path (time constant STEER_GIVE_DECAY) once the push drops under the deadband. Ben's
+# hands-off column torque peaks ~0.85 Nm while steering, under the deadband.
+STEER_GIVE_DEADBAND = 1.0   # Nm
+STEER_GIVE_RATE = 8.0       # deg/s per Nm
+STEER_GIVE_MAX = 10.0       # deg
+STEER_GIVE_DECAY = 1.5      # s
+
+# Release ramp: on a torque takeover, keep the angle request on for RELEASE_RAMP_FRAMES while the
+# command walks onto the measured wheel angle, so the EPS's holding force fades instead of
+# vanishing in one frame (the snap that throws the wheel the way the driver was pushing).
+RELEASE_RAMP_FRAMES = 25    # ~0.25 s
+
 # Pause lateral actuation below this speed (keep the EPS fed with Req=0) so the wheel
 # doesn't creep/center while stopped. 0.447 m/s = 1 mph.
 STANDSTILL_PAUSE_SPEED = 0.447  # m/s
