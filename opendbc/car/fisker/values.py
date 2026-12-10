@@ -285,9 +285,10 @@ HOD_HANDS_ON_HOLD = 0.5               # s
 HOD_STALE = 0.6                       # s
 OVERRIDE_HANDS_OFF_TORQUE = 3.0       # Nm
 OVERRIDE_HANDS_OFF_TRIP_FRAMES = 20   # ~0.2 s
-# With the sensor reading hands on, the takeover trips at this torque (or the slider, if lower). Route 28:
-# over ~200 s of engaged hands-on driving, 1.5 Nm added 3 takeovers to the 21 at 2.0 Nm; 1.2 Nm added 10
-# and 1.0 Nm 19, low enough that a resting grip would keep handing the wheel over.
+# With the sensor reading hands on, the takeover trips at this torque, or at the OceanScape takeover slider
+# (FiskerOverrideTorque) if that is set lower. Route 28: over ~200 s of engaged hands-on driving, 1.5 Nm
+# added 3 takeovers to the 21 at 2.0 Nm; 1.2 Nm added 10 and 1.0 Nm 19, low enough that a resting grip
+# would keep handing the wheel over.
 OVERRIDE_HANDS_ON_TORQUE = 1.5        # Nm
 
 # Steering give: with hands on the wheel, torque past STEER_GIVE_DEADBAND moves the commanded angle

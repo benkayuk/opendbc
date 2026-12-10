@@ -294,7 +294,7 @@ class CarState(CarStateBase):
     self._hod_last_on_nanos = 0
     # The EPS's own intervention bit (~6.5 Nm), apart from our torque takeover
     self.eps_driver_intervening = False
-    # The takeover torque, set live by card from FiskerOverrideTorque (OceanScape's slider). inf hands the
+    # The takeover torque, set live by card from FiskerOverrideTorque (the OceanScape takeover slider). inf hands the
     # takeover to the EPS's own ~6.5 Nm intervention bit alone.
     self.override_torque = OVERRIDE_STEER_TORQUE
 
