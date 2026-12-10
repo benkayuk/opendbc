@@ -285,13 +285,17 @@ HOD_HANDS_ON_HOLD = 0.5               # s
 HOD_STALE = 0.6                       # s
 OVERRIDE_HANDS_OFF_TORQUE = 3.0       # Nm
 OVERRIDE_HANDS_OFF_TRIP_FRAMES = 20   # ~0.2 s
+# With the sensor reading hands on, the takeover trips at this torque (or the slider, if lower). Route 28:
+# over ~200 s of engaged hands-on driving, 1.5 Nm added 3 takeovers to the 21 at 2.0 Nm; 1.2 Nm added 10
+# and 1.0 Nm 19, low enough that a resting grip would keep handing the wheel over.
+OVERRIDE_HANDS_ON_TORQUE = 1.5        # Nm
 
 # Steering give: with hands on the wheel, torque past STEER_GIVE_DEADBAND moves the commanded angle
 # the way the driver pushes, STEER_GIVE_RATE deg/s per Nm over the deadband, so the wheel yields
 # under the hand instead of holding rigidly until the takeover trips. The offset fades back to the
 # planned path (time constant STEER_GIVE_DECAY) once the push drops under the deadband. Ben's
 # hands-off column torque peaks ~0.85 Nm while steering, under the deadband.
-STEER_GIVE_DEADBAND = 1.0   # Nm
+STEER_GIVE_DEADBAND = 0.8   # Nm
 STEER_GIVE_RATE = 8.0       # deg/s per Nm
 STEER_GIVE_MAX = 10.0       # deg
 STEER_GIVE_DECAY = 1.5      # s
@@ -300,6 +304,11 @@ STEER_GIVE_DECAY = 1.5      # s
 # command walks onto the measured wheel angle, so the EPS's holding force fades instead of
 # vanishing in one frame (the snap that throws the wheel the way the driver was pushing).
 RELEASE_RAMP_FRAMES = 25    # ~0.25 s
+
+# Resume blend: when we start steering again (after a takeover, a pause or a fresh engage), the target
+# moves from the measured wheel to the planned angle over RESUME_BLEND_FRAMES (eased in and out), rather
+# than slewing across at the full rate limit.
+RESUME_BLEND_FRAMES = 100   # ~1 s
 
 # Pause lateral actuation below this speed (keep the EPS fed with Req=0) so the wheel
 # doesn't creep/center while stopped. 0.447 m/s = 1 mph.

@@ -14,7 +14,7 @@ from opendbc.car.fisker.stop_assist import StopAssist
 from opendbc.car.fisker.values import (ANGLE_OVERRIDE_AUTO_RELEASE_MAX, ANGLE_OVERRIDE_DEG, ANGLE_OVERRIDE_HANDS_OFF_FRAMES,
                                         ANGLE_OVERRIDE_RELEASE_DEG, ANGLE_OVERRIDE_WINDOW,
                                         CarControllerParams, ICC_0x35B_OVERRIDES, OVERRIDE_RELEASE_TORQUE,
-                                        RELEASE_RAMP_FRAMES, SETTLE_ANGLE_STEP, SETTLE_MAX_TICKS, SPOOF_ADOPT_TIMEOUT_FRAMES, SPOOF_RETRY_FRAMES,
+                                        RELEASE_RAMP_FRAMES, RESUME_BLEND_FRAMES, SETTLE_ANGLE_STEP, SETTLE_MAX_TICKS, SPOOF_ADOPT_TIMEOUT_FRAMES, SPOOF_RETRY_FRAMES,
                                         STANDSTILL_PAUSE_SPEED,
                                         STEER_BIAS_GAIN, STEER_BIAS_MAX, STEER_BIAS_MAX_ANGLE,
                                         STEER_BIAS_MAX_ERROR, STEER_BIAS_MAX_RATE, STEER_BIAS_MIN_SPEED,
@@ -232,6 +232,8 @@ class CarController(CarControllerBase):
     self._torque_yield = False          # driver took over by torque; held until we're steering again
     self.steer_give = 0.0               # deg added to the command toward the driver's push (hands on)
     self._release_ramp = 0              # ticks left fading the EPS out after a torque takeover
+    self._resume_blend = 0              # ticks steered since we last started steering (to RESUME_BLEND_FRAMES)
+    self._resume_from = 0.0             # measured wheel angle the resume blend starts from
     self._sent_angles = deque(maxlen=ANGLE_OVERRIDE_WINDOW)  # angles sent on the last lateral TX ticks
     self._hands_off_frames = 0          # ticks with the driver's hands off and the wheel steady
 
@@ -591,6 +593,16 @@ class CarController(CarControllerBase):
       self._release_ramp -= 1
     else:
       target = desired_angle_deg + self.steer_bias + self.steer_give
+      # Resume blend: ease from the measured wheel onto the plan over RESUME_BLEND_FRAMES of steering.
+      # The blend runs from the wheel angle where steering started, so the target can't creep ahead of it.
+      if lat_active and self.was_tx_lateral_prev:
+        self._resume_blend = min(self._resume_blend + 1, RESUME_BLEND_FRAMES)
+      else:
+        self._resume_blend = 0
+        self._resume_from = CS.out.steeringAngleDeg
+      if self._resume_blend < RESUME_BLEND_FRAMES:
+        x = self._resume_blend / RESUME_BLEND_FRAMES
+        target = self._resume_from + x * x * (3.0 - 2.0 * x) * (target - self._resume_from)
     self.apply_angle_last = apply_fisker_steer_angle_limits(
       target, self.apply_angle_last, CS.out.vEgoRaw,
       CS.out.steeringAngleDeg, lat_active or releasing, engaged,

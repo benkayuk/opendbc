@@ -10,9 +10,9 @@ from opendbc.car.fisker.carcontroller import (CarController, LAT_CANDIDATE_ADDR,
 from opendbc.car.fisker.carstate import CarState
 from opendbc.car.fisker.interface import CarInterface
 from opendbc.car.fisker.values import (ANGLE_OVERRIDE_DEG, ANGLE_OVERRIDE_HANDS_OFF_FRAMES, ANGLE_OVERRIDE_RELEASE_DEG, CANBUS, CAR,
-                                        DBC, HOD_STALE, OVERRIDE_HANDS_OFF_TORQUE, OVERRIDE_HANDS_OFF_TRIP_FRAMES,
+                                        DBC, HOD_STALE, OVERRIDE_HANDS_OFF_TORQUE, OVERRIDE_HANDS_OFF_TRIP_FRAMES, OVERRIDE_HANDS_ON_TORQUE,
                                         OVERRIDE_RELEASE_FRAMES, OVERRIDE_RELEASE_TORQUE,
-                                        OVERRIDE_STEER_TORQUE, OVERRIDE_TRIP_FRAMES, RELEASE_RAMP_FRAMES, STEER_BIAS_MAX,
+                                        OVERRIDE_STEER_TORQUE, OVERRIDE_TRIP_FRAMES, RELEASE_RAMP_FRAMES, RESUME_BLEND_FRAMES, STEER_BIAS_MAX,
                                         STEER_BIAS_MIN_SPEED, STEER_GIVE_DEADBAND, STEER_GIVE_MAX)
 from opendbc.car.lateral import apply_std_steer_angle_limits
 from opendbc.car.fisker.values import CarControllerParams
@@ -370,9 +370,18 @@ class TestSteeringHandover(unittest.TestCase):
         break
     assert cs.hands_on_wheel and cs.driver_intervening
 
-  @parameterized('hod', [1, 0, 3, None])
-  def test_normal_takeover_unless_sensor_sure_hands_off(self, hod):
-    # Hands on, sensor unavailable / error, or no sensor frames at all: today's torque takeover.
+  def test_hands_on_takes_over_lower(self):
+    cs, intervening = self._takeover_feed()
+    for _ in range(50):
+      intervening(0.0, hod=1)
+    assert cs.hands_on_wheel
+    for _ in range(OVERRIDE_TRIP_FRAMES - 1):
+      assert not intervening(OVERRIDE_HANDS_ON_TORQUE + 0.1, hod=1)
+    assert intervening(OVERRIDE_HANDS_ON_TORQUE + 0.1, hod=1)
+
+  @parameterized('hod', [0, 3, None])
+  def test_normal_takeover_unless_sensor_sure(self, hod):
+    # Sensor unavailable / error, or no sensor frames at all: today's torque takeover.
     cs, intervening = self._takeover_feed()
     for _ in range(50):
       intervening(0.0, hod=hod)
@@ -432,6 +441,21 @@ class TestSteeringHandover(unittest.TestCase):
     assert all(b >= a for a, b in zip(angles, angles[1:], strict=False))   # no step back
     assert angles[0] < 0.5 and abs(angles[RELEASE_RAMP_FRAMES - 1] - 3.0) < 0.07
     assert cs.steering_yielded
+
+  def test_resume_blends_onto_plan(self):
+    # Steering again after a takeover eases from where the wheel is onto the plan over about a second.
+    controller, cs, cc, cc_sp = _steering_session(0.0, 0.0)
+    cc.actuators.steeringAngleDeg = 8.0
+    controller.was_lat_active_prev = False   # resuming
+    angles = []
+    for _ in range(400):
+      _, frames = controller.update(cc.as_reader(), cc_sp, cs, 0)
+      if controller.was_tx_lateral_prev:
+        angles.append(candidate_angle(frames))
+        cs.out.steeringAngleDeg = angles[-1]
+    steps = np.diff(angles)
+    assert max(steps) < 0.15                  # no slew at the rate limit
+    assert abs(angles[-1] - 8.0) < 0.07 and len(angles) > RESUME_BLEND_FRAMES
 
   def test_eps_release_not_ramped(self):
     controller, cs, cc, cc_sp = _steering_session(0.0, 0.0)

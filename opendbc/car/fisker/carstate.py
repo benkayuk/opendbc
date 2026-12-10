@@ -13,6 +13,7 @@ from opendbc.car.fisker.values import (
   HOD_STALE,
   OVERRIDE_HANDS_OFF_TORQUE,
   OVERRIDE_HANDS_OFF_TRIP_FRAMES,
+  OVERRIDE_HANDS_ON_TORQUE,
   OVERRIDE_RELEASE_FRAMES,
   OVERRIDE_RELEASE_TORQUE,
   OVERRIDE_STEER_TORQUE,
@@ -438,12 +439,14 @@ class CarState(CarStateBase):
     #
     # The capacitive hands-on sensor tightens this when it is sure the hands are off: a bump or road
     # kick through the column then needs OVERRIDE_HANDS_OFF_TORQUE held for longer. Both counters run
-    # all the time, so a grab the sensor reports late trips the moment it does.
+    # all the time, so a grab the sensor reports late trips the moment it does. Sure the hands are on,
+    # it lowers the trip to OVERRIDE_HANDS_ON_TORQUE for an easier, smoother takeover.
     self._update_hands_on(cp_pt)
     tq = abs(ret.steeringTorque)
     hands_off_torque = max(self.override_torque, OVERRIDE_HANDS_OFF_TORQUE)
+    trip_torque = min(self.override_torque, OVERRIDE_HANDS_ON_TORQUE) if self.hands_on_wheel else self.override_torque
     self._torque_override_trip_frames_hands_off = self._torque_override_trip_frames_hands_off + 1 if tq > hands_off_torque else 0
-    if tq > self.override_torque:
+    if tq > trip_torque:
       self._torque_override_trip_frames += 1
       self._torque_override_release_frames = 0
       if self.hands_off_wheel:
@@ -459,7 +462,7 @@ class CarState(CarStateBase):
           self._torque_override_latch = False
       else:
         self._torque_override_release_frames = 0
-    if tq <= self.override_torque:
+    if tq <= trip_torque:
       self._torque_override_trip_frames = 0
     torque_override = self._torque_override_latch
     self.eps_driver_intervening = drvr_intv_vld and drvr_intv
