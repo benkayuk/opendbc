@@ -252,6 +252,29 @@ class TestSteeringHandover(unittest.TestCase):
     assert controller._angle_override_latch != released
     assert cs.steering_yielded != released
 
+  def test_torque_takeover_reported_until_steering_again(self):
+    # A plain torque takeover is reported as steeringYielded too (the "You Are Steering" alert), from
+    # the grab until we're transmitting and steering again after the release.
+    controller, cs, cc, cc_sp = _steering_session(5.0, 5.0)
+    controller.update(cc.as_reader(), cc_sp, cs, 0)
+    assert not cs.steering_yielded
+    cs.driver_intervening = True
+    controller.update(cc.as_reader(), cc_sp, cs, 0)
+    assert cs.steering_yielded and not controller._angle_override_latch
+    cs.driver_intervening = False      # carstate's release hysteresis has passed
+    ticks = 0
+    while cs.steering_yielded and ticks < 500:
+      controller.update(cc.as_reader(), cc_sp, cs, 0)
+      ticks += 1
+    assert ticks >= controller.ENGAGE_DELAY_TICKS   # held through the re-entry delay
+    assert not cs.steering_yielded and controller.was_lat_active_prev
+
+  def test_torque_takeover_at_standstill_not_reported(self):
+    controller, cs, cc, cc_sp = _steering_session(5.0, 5.0, speed=0.0)
+    cs.driver_intervening = True
+    controller.update(cc.as_reader(), cc_sp, cs, 0)
+    assert not cs.steering_yielded     # stopped: lateral is paused anyway, nothing to tell
+
   def test_torque_override_yields_below_eps_threshold(self):
     car = _make_car()
     # The EPS's own intervention bit only trips at ~6.5 Nm. We yield proactively at

@@ -228,6 +228,7 @@ class CarController(CarControllerBase):
     self._settle_hold = 0               # ticks left to wait for the wheel to stop self-centering
     self._prev_steer_angle = 0.0        # for the settle angle-rate check
     self._angle_override_latch = False  # measured wheel diverged far from command -> driver steering
+    self._torque_yield = False          # driver took over by torque; held until we're steering again
     self._sent_angles = deque(maxlen=ANGLE_OVERRIDE_WINDOW)  # angles sent on the last lateral TX ticks
     self._hands_off_frames = 0          # ticks with the driver's hands off and the wheel steady
 
@@ -682,9 +683,17 @@ class CarController(CarControllerBase):
       self._sent_angles.append(self.apply_angle_last)
     else:
       self._sent_angles.clear()
-    # The wheel is the driver's alone (we've stopped sending) while the session is engaged: carstate
-    # reports it so sunnypilot tells the driver (CarStateSP.steeringYielded).
-    CS.steering_yielded = lat_engaged and (self._angle_override_latch or self._override_eps_recovery)
+    # The wheel is the driver's alone while the session is engaged: carstate reports it so
+    # sunnypilot tells the driver (CarStateSP.steeringYielded). A torque takeover counts too, held
+    # from the grab until we're actually steering again (past the release hysteresis, the engage
+    # delay and the settle wait), or until the car is stopped and the driver has let go.
+    if not lat_engaged or (lat_active and tx_lateral and self._settle_hold == 0) or \
+       (standstill_pause and not CS.driver_intervening):
+      self._torque_yield = False
+    if lat_engaged and CS.driver_intervening and not standstill_pause:
+      self._torque_yield = True
+    CS.steering_yielded = lat_engaged and (self._angle_override_latch or self._override_eps_recovery
+                                           or self._torque_yield)
 
     self._record_steer_bias_tick(tx_lateral and lat_active and self.was_tx_lateral_prev
                                  and CS.eps_lat_sts == 2 and not CS.out.steeringPressed
