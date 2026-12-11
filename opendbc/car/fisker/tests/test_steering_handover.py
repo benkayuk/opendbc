@@ -457,6 +457,36 @@ class TestSteeringHandover(unittest.TestCase):
     assert max(steps) < 0.15                  # no slew at the rate limit
     assert abs(angles[-1] - 8.0) < 0.07 and len(angles) > RESUME_BLEND_FRAMES
 
+  @parameterized('unwound', [3.0, 18.0])
+  def test_quick_resume_at_held_angle(self, unwound):
+    # Mid-corner correction: the driver holds the wheel at 20 deg (the plan says 10), then lets go and it starts to
+    # unwind. We take it straight back (no engage delay or settle wait) at the angle they held, then ease onto the
+    # plan; if it already ran further than RESUME_HOLD_MAX_DEG, from where it is.
+    controller, cs, cc, cc_sp = _steering_session(10.0, 10.0)
+    controller._resume_blend = RESUME_BLEND_FRAMES
+    controller.update(cc.as_reader(), cc_sp, cs, 0)
+    cs.driver_intervening = True
+    cs.out.steeringTorque = 1.8
+    cs.out.steeringAngleDeg = 20.0
+    for _ in range(RELEASE_RAMP_FRAMES + 20):
+      controller.update(cc.as_reader(), cc_sp, cs, 0)
+    cs.out.steeringTorque = 0.0            # hands off: the wheel unwinds through carstate's release hysteresis
+    cs.out.steeringAngleDeg = 20.0 - unwound
+    controller.update(cc.as_reader(), cc_sp, cs, 0)
+    cs.driver_intervening = False
+    _, frames = controller.update(cc.as_reader(), cc_sp, cs, 0)
+    messages = {addr: data for addr, data, bus in frames if bus == CANBUS.pt}
+    assert (messages[0x1C0][3] >> 6) & 3 == 1 and controller.engage_delay_remaining == 0
+    assert controller._resume_from == 20.0 - (unwound if unwound > 15 else 0.0)
+    angles = []
+    for _ in range(RESUME_BLEND_FRAMES + 50):
+      _, frames = controller.update(cc.as_reader(), cc_sp, cs, 0)
+      angles.append(candidate_angle(frames))
+      cs.out.steeringAngleDeg = angles[-1]
+    if unwound < 15:
+      assert abs(angles[10] - 20.0) < 1.0                                         # held there first
+    assert abs(angles[-1] - 10.0) < 0.1                                           # then onto the plan
+
   def test_eps_release_not_ramped(self):
     controller, cs, cc, cc_sp = _steering_session(0.0, 0.0)
     controller.update(cc.as_reader(), cc_sp, cs, 0)

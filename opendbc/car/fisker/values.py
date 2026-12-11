@@ -271,7 +271,7 @@ OVERRIDE_TRIP_FRAMES = 10      # ~0.1 s
 # OVERRIDE_RELEASE_TORQUE and stays there OVERRIDE_RELEASE_FRAMES (~100 Hz). Prevents the
 # grab/release chatter when the driver holds steady near the trip point.
 OVERRIDE_RELEASE_TORQUE = 0.5  # Nm — resume gate (above the ~0.3 Nm hands-off floor; tuned on-car)
-OVERRIDE_RELEASE_FRAMES = 25   # ~0.25 s
+OVERRIDE_RELEASE_FRAMES = 10   # ~0.1 s: was 0.25 s, but the wheel runs back toward center while we wait (2026-12-11)
 
 # Hands-on wheel sensor (capacitive, HOD_LINADAS_A_01 0x387, ~5 Hz). It reports a grab 0.2-0.4 s after
 # the hand lands, so "hands on" is held for HOD_HANDS_ON_HOLD after the last hands-on frame, and a
@@ -310,6 +310,13 @@ RELEASE_RAMP_FRAMES = 25    # ~0.25 s
 # moves from the measured wheel to the planned angle over RESUME_BLEND_FRAMES (eased in and out), rather
 # than slewing across at the full rate limit.
 RESUME_BLEND_FRAMES = 100   # ~1 s
+
+# Quick resume after a torque takeover: the wheel is let go mid-corner, and waiting out the engage delay and
+# the settle wait left it free to unwind for up to ~2 s, so the car ran wide (Ben, 2026-12-11). We keep
+# transmitting through a takeover, so we take the wheel back on the next tick, at the last angle the driver
+# held it (torque still on it), and blend from there onto the plan. Not when the wheel has already run more
+# than RESUME_HOLD_MAX_DEG off that angle: then from where it is.
+RESUME_HOLD_MAX_DEG = 15.0  # deg
 
 # Pause lateral actuation below this speed (keep the EPS fed with Req=0) so the wheel
 # doesn't creep/center while stopped. 0.447 m/s = 1 mph.
