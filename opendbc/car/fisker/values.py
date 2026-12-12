@@ -271,7 +271,10 @@ OVERRIDE_TRIP_FRAMES = 10      # ~0.1 s
 # OVERRIDE_RELEASE_TORQUE and stays there OVERRIDE_RELEASE_FRAMES (~100 Hz). Prevents the
 # grab/release chatter when the driver holds steady near the trip point.
 OVERRIDE_RELEASE_TORQUE = 0.5  # Nm — resume gate (above the ~0.3 Nm hands-off floor; tuned on-car)
-OVERRIDE_RELEASE_FRAMES = 10   # ~0.1 s: was 0.25 s, but the wheel runs back toward center while we wait (2026-12-11)
+# Torque between OVERRIDE_RELEASE_TORQUE and the trip neither counts toward the release nor restarts it: when the
+# driver lets go mid-corner the self-centering wheel drags the hand and the column briefly reads 1-1.5 Nm, which
+# used to restart the count while the wheel unwound 20 deg (route 81, 2026-12-11).
+OVERRIDE_RELEASE_FRAMES = 5    # ~0.05 s: was 0.25 s, then 0.1 s; the wheel runs back toward center while we wait
 
 # Hands-on wheel sensor (capacitive, HOD_LINADAS_A_01 0x387, ~5 Hz). It reports a grab 0.2-0.4 s after
 # the hand lands, so "hands on" is held for HOD_HANDS_ON_HOLD after the last hands-on frame, and a
@@ -285,6 +288,11 @@ HOD_HANDS_ON_HOLD = 0.5               # s
 HOD_STALE = 0.6                       # s
 OVERRIDE_HANDS_OFF_TORQUE = 3.0       # Nm
 OVERRIDE_HANDS_OFF_TRIP_FRAMES = 20   # ~0.2 s
+# The sensor is slow to see a hand come back, so for HOD_AFTER_TAKEOVER after a takeover ends the hands
+# count as on: a driver who just handed the wheel back is the one most likely to grab it again. Route 81
+# (2026-12-11, 1277.8 s): it read hands off for 0.4 s while the driver pushed 3-8 Nm to re-take the wheel,
+# and the EPS gave up at 8 Nm with a jolt before the hands-off 0.2 s had run.
+HOD_AFTER_TAKEOVER = 2.0              # s
 # With the sensor reading hands on, the takeover trips at this torque, or at the OceanScape takeover slider
 # (FiskerOverrideTorque) if that is set lower. Route 28: over ~200 s of engaged hands-on driving, 1.5 Nm
 # added 3 takeovers to the 21 at 2.0 Nm; 1.2 Nm added 10 and 1.0 Nm 19, low enough that a resting grip
@@ -304,19 +312,28 @@ STEER_GIVE_DECAY = 1.5      # s
 # Release ramp: on a torque takeover, keep the angle request on for RELEASE_RAMP_FRAMES while the
 # command walks onto the measured wheel angle, so the EPS's holding force fades instead of
 # vanishing in one frame (the snap that throws the wheel the way the driver was pushing).
-RELEASE_RAMP_FRAMES = 25    # ~0.25 s
+# Cut short once the driver pushes past RELEASE_RAMP_MAX_TORQUE: holding on longer only stores more force for
+# the EPS to dump (route 81: 4-6 Nm through the ramp, then an EPS abort and a 3000 deg/s^2 jolt).
+RELEASE_RAMP_FRAMES = 15    # ~0.15 s
+RELEASE_RAMP_MAX_TORQUE = 3.0  # Nm
 
 # Resume blend: when we start steering again (after a takeover, a pause or a fresh engage), the target
 # moves from the measured wheel to the planned angle over RESUME_BLEND_FRAMES (eased in and out), rather
 # than slewing across at the full rate limit.
 RESUME_BLEND_FRAMES = 100   # ~1 s
+# After a torque takeover the wheel is usually still moving, so the quick resume eases out instead, over
+# QUICK_RESUME_BLEND_FRAMES: it moves at once and lands gently. (Eased in, it barely moved for the first
+# 0.3 s while the wheel kept unwinding, route 81.)
+QUICK_RESUME_BLEND_FRAMES = 60   # ~0.6 s
 
 # Quick resume after a torque takeover: the wheel is let go mid-corner, and waiting out the engage delay and
 # the settle wait left it free to unwind for up to ~2 s, so the car ran wide (Ben, 2026-12-11). We keep
-# transmitting through a takeover, so we take the wheel back on the next tick, at the last angle the driver
-# held it (torque still on it), and blend from there onto the plan. Not when the wheel has already run more
-# than RESUME_HOLD_MAX_DEG off that angle: then from where it is.
-RESUME_HOLD_MAX_DEG = 15.0  # deg
+# transmitting through a takeover, so we take the wheel back on the next tick. The start is the last angle
+# the driver held the wheel at firmly (RESUME_HOLD_TORQUE the way they were pushing), but only when that lies
+# toward the plan from the wheel, and no further than the plan. Otherwise the driver was steering away from
+# the plan (route 81, 351.8 s: a resume back to the held angle against an unwinding wheel and a planned turn
+# the other way had the driver fighting 6 Nm until the EPS let go), so we start from the wheel itself.
+RESUME_HOLD_TORQUE = 1.0    # Nm
 
 # Pause lateral actuation below this speed (keep the EPS fed with Req=0) so the wheel
 # doesn't creep/center while stopped. 0.447 m/s = 1 mph.

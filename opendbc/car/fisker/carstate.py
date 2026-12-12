@@ -9,6 +9,7 @@ from opendbc.car.fisker.values import (
   BUTTON_MAP,
   CANBUS,
   DBC,
+  HOD_AFTER_TAKEOVER,
   HOD_HANDS_ON_HOLD,
   HOD_STALE,
   OVERRIDE_HANDS_OFF_TORQUE,
@@ -292,6 +293,7 @@ class CarState(CarStateBase):
     self.hands_on_wheel = False
     self.hands_off_wheel = False
     self._hod_last_on_nanos = 0
+    self._last_takeover_nanos = 0       # last frame a torque takeover was latched
     # The EPS's own intervention bit (~6.5 Nm), apart from our torque takeover
     self.eps_driver_intervening = False
     # The takeover torque, set live by card from FiskerOverrideTorque (the OceanScape takeover slider). inf hands the
@@ -329,7 +331,8 @@ class CarState(CarStateBase):
   def _update_hands_on(self, cp_pt) -> None:
     """Hands-on wheel sensor (HOD_LINADAS_A_01, ~5 Hz). Hands on is held HOD_HANDS_ON_HOLD after the last
     hands-on frame (it flickers on a light grip); hands off needs a fresh hands-off frame and no hands on
-    within the hold. Unavailable, error, missing or stale frames leave both False."""
+    within the hold, and the hands count as on for HOD_AFTER_TAKEOVER after a takeover (the sensor is slow to
+    see the hand that just let go come back). Otherwise unavailable, error, missing or stale frames leave both False."""
     now = cp_pt.ts_nanos["EPS_0x1C4"]["EPS_DrvrSteerTq"]
     hod_nanos = cp_pt.ts_nanos["HOD_LINADAS_A_01"]["HOD_Detection"]
     fresh = hod_nanos > 0 and now - hod_nanos < HOD_STALE * 1e9
@@ -337,6 +340,10 @@ class CarState(CarStateBase):
     if detection == 1:
       self._hod_last_on_nanos = hod_nanos
     recent_on = self._hod_last_on_nanos > 0 and now - self._hod_last_on_nanos < HOD_HANDS_ON_HOLD * 1e9
+    if self._torque_override_latch:
+      self._last_takeover_nanos = now
+    after_takeover = self._last_takeover_nanos > 0 and now - self._last_takeover_nanos < HOD_AFTER_TAKEOVER * 1e9
+    recent_on = recent_on or (fresh and after_takeover)
     self.hands_on_wheel = fresh and recent_on
     self.hands_off_wheel = fresh and detection == 2 and not recent_on
 
@@ -460,8 +467,6 @@ class CarState(CarStateBase):
         self._torque_override_release_frames += 1
         if self._torque_override_release_frames >= OVERRIDE_RELEASE_FRAMES:
           self._torque_override_latch = False
-      else:
-        self._torque_override_release_frames = 0
     if tq <= trip_torque:
       self._torque_override_trip_frames = 0
     torque_override = self._torque_override_latch

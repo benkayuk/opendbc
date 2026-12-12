@@ -14,7 +14,8 @@ from opendbc.car.fisker.stop_assist import StopAssist
 from opendbc.car.fisker.values import (ANGLE_OVERRIDE_AUTO_RELEASE_MAX, ANGLE_OVERRIDE_DEG, ANGLE_OVERRIDE_HANDS_OFF_FRAMES,
                                         ANGLE_OVERRIDE_RELEASE_DEG, ANGLE_OVERRIDE_WINDOW,
                                         CarControllerParams, ICC_0x35B_OVERRIDES, OVERRIDE_RELEASE_TORQUE,
-                                        RELEASE_RAMP_FRAMES, RESUME_BLEND_FRAMES, RESUME_HOLD_MAX_DEG, SETTLE_ANGLE_STEP, SETTLE_MAX_TICKS, SPOOF_ADOPT_TIMEOUT_FRAMES, SPOOF_RETRY_FRAMES,
+                                        QUICK_RESUME_BLEND_FRAMES, RELEASE_RAMP_FRAMES, RELEASE_RAMP_MAX_TORQUE,
+                                        RESUME_BLEND_FRAMES, RESUME_HOLD_TORQUE, SETTLE_ANGLE_STEP, SETTLE_MAX_TICKS, SPOOF_ADOPT_TIMEOUT_FRAMES, SPOOF_RETRY_FRAMES,
                                         STANDSTILL_PAUSE_SPEED,
                                         STEER_BIAS_GAIN, STEER_BIAS_MAX, STEER_BIAS_MAX_ANGLE,
                                         STEER_BIAS_MAX_ERROR, STEER_BIAS_MAX_RATE, STEER_BIAS_MIN_SPEED,
@@ -234,7 +235,9 @@ class CarController(CarControllerBase):
     self._release_ramp = 0              # ticks left fading the EPS out after a torque takeover
     self._resume_blend = 0              # ticks steered since we last started steering (to RESUME_BLEND_FRAMES)
     self._resume_from = 0.0             # measured wheel angle the resume blend starts from
-    self._held_angle = None             # wheel angle while the driver last had torque on it during a takeover
+    self._held_angle = None             # wheel angle while the driver last pushed firmly during a takeover
+    self._push_sign = 0.0               # which way the driver pushed when the takeover tripped
+    self._resume_quick = False          # this resume came straight back from a torque takeover (eased out)
     self._sent_angles = deque(maxlen=ANGLE_OVERRIDE_WINDOW)  # angles sent on the last lateral TX ticks
     self._hands_off_frames = 0          # ticks with the driver's hands off and the wheel steady
 
@@ -424,6 +427,14 @@ class CarController(CarControllerBase):
       _addr, stamped, _bus = self._stamp(accel_msg, ACCEL_CAN_ID, trip, reset_k, secoc_k)
       can_sends.append((ACCEL_CANDIDATE_ADDR, stamped, LAT_CANDIDATE_BUS))
 
+  def _resume_start(self, wheel: float, plan: float) -> float:
+    """Where the resume blend starts: the held angle when it lies toward the plan from the wheel (no further
+    than the plan), else the wheel."""
+    held = self._held_angle
+    if held is None or (held - wheel) * (plan - wheel) <= 0.0:
+      return wheel
+    return held if abs(held - wheel) <= abs(plan - wheel) else plan
+
   def update(self, CC, CC_SP, CS, now_nanos):
     actuators = CC.actuators
     can_sends = []
@@ -535,9 +546,12 @@ class CarController(CarControllerBase):
     # in one frame and throwing the wheel the way the driver was pushing. Not for the EPS's own
     # ~6.5 Nm release (it has already let go), the angle-divergence yield, or a stop.
     torque_takeover = CS.driver_intervening and not CS.eps_driver_intervening
+    steer_torque = CS.out.steeringTorque
     if torque_takeover and self.was_lat_active_prev:
       self._release_ramp = RELEASE_RAMP_FRAMES
-    if not (torque_takeover and CC.latActive and secoc_ok) or standstill_pause or self._angle_override_latch:
+      self._push_sign = float(np.sign(steer_torque))
+    if (not (torque_takeover and CC.latActive and secoc_ok) or standstill_pause or self._angle_override_latch
+        or abs(steer_torque) >= RELEASE_RAMP_MAX_TORQUE):
       self._release_ramp = 0
     releasing = self._release_ramp > 0
 
@@ -545,7 +559,6 @@ class CarController(CarControllerBase):
     # command the way the driver pushes, so the wheel yields under the hand before the takeover trips.
     # Fades back to the planned path once the push eases; dropped whenever we aren't steering (the
     # resume re-grabs from the measured wheel anyway).
-    steer_torque = CS.out.steeringTorque
     if not lat_active:
       self.steer_give = 0.0
     elif CS.hands_on_wheel and not self._remote_active and abs(steer_torque) > STEER_GIVE_DEADBAND:
@@ -561,8 +574,8 @@ class CarController(CarControllerBase):
     # target rather than yanking it. The fresh-engage rising edge (below) handles the very
     # first engage; this handles resumes within a session.
     resume_edge = lat_active and not self.was_lat_active_prev and self.was_lat_engaged_prev
-    # Quick resume: after a torque takeover we never stopped transmitting, so take the wheel straight back at the
-    # angle the driver held it (RESUME_HOLD_MAX_DEG in values.py) instead of the delay and settle wait.
+    # Quick resume: after a torque takeover we never stopped transmitting, so take the wheel straight back
+    # (see RESUME_HOLD_TORQUE in values.py) instead of the delay and settle wait.
     quick_resume = (resume_edge and self.was_tx_lateral_prev and self._held_angle is not None
                     and not self._override_eps_recovery)
     if resume_edge and not quick_resume:
@@ -598,16 +611,19 @@ class CarController(CarControllerBase):
       self._release_ramp -= 1
     else:
       target = desired_angle_deg + self.steer_bias + self.steer_give
-      # Resume blend: ease from the measured wheel onto the plan over RESUME_BLEND_FRAMES of steering.
-      # The blend runs from the wheel angle where steering started, so the target can't creep ahead of it.
+      # Resume blend: ease from the start angle onto the plan (see RESUME_BLEND_FRAMES). The start is fixed
+      # when steering starts, so the target can't creep ahead of the wheel. Straight after a takeover it is
+      # the angle the driver held, if that is toward the plan (capped at the plan), and the blend eases out.
       if lat_active and self.was_tx_lateral_prev:
         self._resume_blend = min(self._resume_blend + 1, RESUME_BLEND_FRAMES)
       else:
         self._resume_blend = 0
-        held = self._held_angle
-        wheel_now = CS.out.steeringAngleDeg
-        self._resume_from = held if held is not None and abs(held - wheel_now) <= RESUME_HOLD_MAX_DEG else wheel_now
-      if self._resume_blend < RESUME_BLEND_FRAMES:
+        self._resume_from = self._resume_start(CS.out.steeringAngleDeg, target)
+        self._resume_quick = self._held_angle is not None
+      if self._resume_quick and self._resume_blend < QUICK_RESUME_BLEND_FRAMES:
+        x = self._resume_blend / QUICK_RESUME_BLEND_FRAMES
+        target = self._resume_from + x * (2.0 - x) * (target - self._resume_from)
+      elif not self._resume_quick and self._resume_blend < RESUME_BLEND_FRAMES:
         x = self._resume_blend / RESUME_BLEND_FRAMES
         target = self._resume_from + x * x * (3.0 - 2.0 * x) * (target - self._resume_from)
     self.apply_angle_last = apply_fisker_steer_angle_limits(
@@ -617,7 +633,7 @@ class CarController(CarControllerBase):
     # The angle the driver last held the wheel at during a torque takeover, for the quick resume
     if lat_active or not lat_engaged or self._angle_override_latch or standstill_pause:
       self._held_angle = None
-    elif torque_takeover and abs(steer_torque) >= OVERRIDE_RELEASE_TORQUE:
+    elif torque_takeover and steer_torque * self._push_sign >= RESUME_HOLD_TORQUE:
       self._held_angle = CS.out.steeringAngleDeg
 
     # "We ARE OEM" counter continuation. All three counters (alive_1d0, alive_1c0,

@@ -10,9 +10,11 @@ from opendbc.car.fisker.carcontroller import (CarController, LAT_CANDIDATE_ADDR,
 from opendbc.car.fisker.carstate import CarState
 from opendbc.car.fisker.interface import CarInterface
 from opendbc.car.fisker.values import (ANGLE_OVERRIDE_DEG, ANGLE_OVERRIDE_HANDS_OFF_FRAMES, ANGLE_OVERRIDE_RELEASE_DEG, CANBUS, CAR,
-                                        DBC, HOD_STALE, OVERRIDE_HANDS_OFF_TORQUE, OVERRIDE_HANDS_OFF_TRIP_FRAMES, OVERRIDE_HANDS_ON_TORQUE,
+                                        DBC, HOD_AFTER_TAKEOVER, HOD_STALE,
+                                        OVERRIDE_HANDS_OFF_TORQUE, OVERRIDE_HANDS_OFF_TRIP_FRAMES, OVERRIDE_HANDS_ON_TORQUE,
                                         OVERRIDE_RELEASE_FRAMES, OVERRIDE_RELEASE_TORQUE,
-                                        OVERRIDE_STEER_TORQUE, OVERRIDE_TRIP_FRAMES, RELEASE_RAMP_FRAMES, RESUME_BLEND_FRAMES, STEER_BIAS_MAX,
+                                        OVERRIDE_STEER_TORQUE, OVERRIDE_TRIP_FRAMES, RELEASE_RAMP_FRAMES, RELEASE_RAMP_MAX_TORQUE,
+                                        RESUME_BLEND_FRAMES, STEER_BIAS_MAX,
                                         STEER_BIAS_MIN_SPEED, STEER_GIVE_DEADBAND, STEER_GIVE_MAX)
 from opendbc.car.lateral import apply_std_steer_angle_limits
 from opendbc.car.fisker.values import CarControllerParams
@@ -358,6 +360,33 @@ class TestSteeringHandover(unittest.TestCase):
       assert not intervening(OVERRIDE_HANDS_OFF_TORQUE + 0.3, hod=2)
     assert intervening(OVERRIDE_HANDS_OFF_TORQUE + 0.3, hod=2)
 
+  def test_hands_count_as_on_after_takeover(self):
+    # The sensor reads hands off just after a hand-back; a re-grab still trips at the hands-on torque.
+    cs, intervening = self._takeover_feed()
+    for _ in range(50):
+      intervening(0.0, hod=1)
+    for _ in range(OVERRIDE_TRIP_FRAMES + 2):
+      intervening(OVERRIDE_HANDS_ON_TORQUE + 0.3, hod=1)
+    for _ in range(OVERRIDE_RELEASE_FRAMES + 60):
+      intervening(0.0, hod=2)
+    assert not cs.driver_intervening and cs.hands_on_wheel
+    for _ in range(OVERRIDE_TRIP_FRAMES + 1):
+      intervening(OVERRIDE_HANDS_ON_TORQUE + 0.3, hod=2)
+    assert cs.driver_intervening
+    for _ in range(int(HOD_AFTER_TAKEOVER * 100) + 50):
+      intervening(0.0, hod=2)
+    assert cs.hands_off_wheel and not cs.hands_on_wheel
+
+  def test_release_count_survives_drag_torque(self):
+    # Letting go mid-corner, the unwinding wheel drags the hand: torque under the trip doesn't restart the count.
+    cs, intervening = self._takeover_feed()
+    for _ in range(OVERRIDE_TRIP_FRAMES + 2):
+      intervening(OVERRIDE_STEER_TORQUE + 0.5)
+    for _ in range(OVERRIDE_RELEASE_FRAMES - 1):
+      intervening(0.0)
+    assert intervening(OVERRIDE_STEER_TORQUE - 0.5)
+    assert not intervening(0.0)
+
   def test_late_hands_on_reading_trips_at_once(self):
     # A real grab lands before the sensor reports it: once it does, the push already held counts.
     cs, intervening = self._takeover_feed()
@@ -457,12 +486,12 @@ class TestSteeringHandover(unittest.TestCase):
     assert max(steps) < 0.15                  # no slew at the rate limit
     assert abs(angles[-1] - 8.0) < 0.07 and len(angles) > RESUME_BLEND_FRAMES
 
-  @parameterized('unwound', [3.0, 18.0])
-  def test_quick_resume_at_held_angle(self, unwound):
-    # Mid-corner correction: the driver holds the wheel at 20 deg (the plan says 10), then lets go and it starts to
-    # unwind. We take it straight back (no engage delay or settle wait) at the angle they held, then ease onto the
-    # plan; if it already ran further than RESUME_HOLD_MAX_DEG, from where it is.
-    controller, cs, cc, cc_sp = _steering_session(10.0, 10.0)
+  @parameterized('plan, start', [(25.0, 20.0), (15.0, 15.0), (-10.0, 8.0)])
+  def test_quick_resume_at_held_angle(self, plan, start):
+    # Mid-corner correction: the driver holds the wheel at 20 deg, then lets go and it unwinds to 8 deg. We take it
+    # straight back (no engage delay or settle wait). From the angle they held when that is toward the plan, no
+    # further than the plan; when the plan turns the other way (they were steering away from it), from the wheel.
+    controller, cs, cc, cc_sp = _steering_session(plan, plan)
     controller._resume_blend = RESUME_BLEND_FRAMES
     controller.update(cc.as_reader(), cc_sp, cs, 0)
     cs.driver_intervening = True
@@ -470,22 +499,37 @@ class TestSteeringHandover(unittest.TestCase):
     cs.out.steeringAngleDeg = 20.0
     for _ in range(RELEASE_RAMP_FRAMES + 20):
       controller.update(cc.as_reader(), cc_sp, cs, 0)
-    cs.out.steeringTorque = 0.0            # hands off: the wheel unwinds through carstate's release hysteresis
-    cs.out.steeringAngleDeg = 20.0 - unwound
+    cs.out.steeringTorque = 0.3            # hands off: the wheel unwinds through carstate's release hysteresis
+    cs.out.steeringAngleDeg = 8.0
     controller.update(cc.as_reader(), cc_sp, cs, 0)
     cs.driver_intervening = False
     _, frames = controller.update(cc.as_reader(), cc_sp, cs, 0)
     messages = {addr: data for addr, data, bus in frames if bus == CANBUS.pt}
     assert (messages[0x1C0][3] >> 6) & 3 == 1 and controller.engage_delay_remaining == 0
-    assert controller._resume_from == 20.0 - (unwound if unwound > 15 else 0.0)
+    assert controller._resume_from == start
     angles = []
-    for _ in range(RESUME_BLEND_FRAMES + 50):
+    for _ in range(RESUME_BLEND_FRAMES + 150):
       _, frames = controller.update(cc.as_reader(), cc_sp, cs, 0)
       angles.append(candidate_angle(frames))
       cs.out.steeringAngleDeg = angles[-1]
-    if unwound < 15:
-      assert abs(angles[10] - 20.0) < 1.0                                         # held there first
-    assert abs(angles[-1] - 10.0) < 0.1                                           # then onto the plan
+    assert abs(angles[-1] - plan) < 0.1                                           # then onto the plan
+    if start == 8.0:
+      assert np.all(np.diff(angles) <= 1e-6)                                      # never back the way they pushed
+
+  def test_release_ramp_cut_by_hard_push(self):
+    # A push past RELEASE_RAMP_MAX_TORQUE drops the request at once rather than storing more force in the EPS.
+    controller, cs, cc, cc_sp = _steering_session(0.0, 0.0)
+    controller.update(cc.as_reader(), cc_sp, cs, 0)
+    cs.out.steeringAngleDeg = 2.0
+    cs.out.steeringTorque = -1.8
+    cs.driver_intervening = True
+    _, frames = controller.update(cc.as_reader(), cc_sp, cs, 0)
+    messages = {addr: data for addr, data, bus in frames if bus == CANBUS.pt}
+    assert (messages[0x1C0][3] >> 6) & 3 == 1
+    cs.out.steeringTorque = -(RELEASE_RAMP_MAX_TORQUE + 0.5)
+    _, frames = controller.update(cc.as_reader(), cc_sp, cs, 0)
+    messages = {addr: data for addr, data, bus in frames if bus == CANBUS.pt}
+    assert (messages[0x1C0][3] >> 6) & 3 == 0
 
   def test_eps_release_not_ramped(self):
     controller, cs, cc, cc_sp = _steering_session(0.0, 0.0)
