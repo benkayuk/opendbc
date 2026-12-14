@@ -99,8 +99,15 @@ class TestFiskerDashFilter(unittest.TestCase):
       self._advance(100_000)
     self.assertEqual(self._warn(), (0, 0, 0))
     # a new ACC-fault text long after the window shows
-    self._advance(1_000_000)
+    self._advance(5_000_000)
     self.assertEqual(self._warn(text=ACC_TEXT, chime=FAULT_CHIME), (ACC_TEXT, 0, FAULT_CHIME))
+
+  def test_text_ten_seconds_after_the_cancel_hidden(self):
+    # route 82 (2026-12-13): the text came 10.06 s after the blip
+    self._gear(GEAR_D)
+    self._cancel()
+    self._advance(10_060_000)
+    self.assertEqual(self._warn(text=ACC_TEXT, chime=FAULT_CHIME), (0, 0, 0))
 
   def test_other_warnings_untouched(self):
     self._gear(GEAR_D)

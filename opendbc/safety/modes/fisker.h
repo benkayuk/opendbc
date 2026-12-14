@@ -291,15 +291,15 @@ static void fisker_stop_assist_modify(CANPacket_t *to_send) {
 // through ADAS_Sts_ACC_ICC 10 (Failure_irreversible) for 20-40 ms on its way to Standby, and
 // ACC sits in 9/10 the whole time the car is out of a forward gear. Each time, the ADAS
 // lights the cluster's yellow ADAS fault telltale (ADAS_SysFltWarnReq=1) for ~50 ms and
-// shows "ACC fault" (ADAS_IDS_WarnTxtReq=7) with the fault chime, sometimes 5-6 s later
-// (2026-10-28 drive). None of it is a real fault: ACC is back in Standby straight away.
+// shows "ACC fault" (ADAS_IDS_WarnTxtReq=7) with the fault chime, sometimes 5-10 s later
+// (2026-10-28, 2026-12-13 drives). None of it is a real fault: ACC is back in Standby straight away.
 // fisker_fwd_modify clears just those values on their way to the cluster while the episode
 // is "hideable": ACC failed for under FISKER_ACC_FAIL_TRANSIENT_US, or the car is out of a
 // forward gear. A failure that persists in D, a critical fault (SysFltWarnReq=2) and every
 // other ADAS warning still reach the cluster unchanged.
 #define FISKER_ACC_FAIL_TRANSIENT_US  1000000U   // ACC failure longer than this in D is real
 #define FISKER_ACC_TELLTALE_HIDE_US   1000000U   // telltale trails the failure by ~50 ms
-#define FISKER_ACC_TEXT_HIDE_US      10000000U   // "ACC fault" text can follow up to ~6.3 s later
+#define FISKER_ACC_TEXT_HIDE_US      15000000U   // "ACC fault" text can follow up to ~10.1 s later (route 82)
 #define FISKER_ACC_FAULT_TEXT         7U         // ADAS_IDS_WarnTxtReq ACC_fault
 #define FISKER_ADAS_FAULT_CHIME       3U         // ADAS_ChimeReq Fault_chime
 #define FISKER_0x317_DATA_ID          205U       // E2E DataID of ADAS_0x317
