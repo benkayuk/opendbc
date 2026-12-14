@@ -25,6 +25,8 @@ from opendbc.car.fisker.values import (
   OVERRIDE_STEER_TORQUE,
   OVERRIDE_TRIP_FRAMES,
   STEER_THRESHOLD,
+  TAKEOVER_MAX_STEER_ANGLE,
+  TAKEOVER_MIN_ACCEL,
 )
 
 
@@ -113,6 +115,8 @@ ACC_FAULT_DEBOUNCE_FRAMES = 50
 # watchdog paused the copy.
 ACC_STARTUP_GRACE_FRAMES = 6000  # 60 s
 ACC_READY_STATES = (2, 3, 4, 5, 6, 7, 8, 11)  # Standby and every state past it
+
+FACM_ACTIVE_STATES = (4, 5, 7, 8)  # ADAS_FACM_Sts: the car's forward collision system is warning or braking
 
 
 # Every signal in ICC_0x52A. Enumerated once here so carstate snapshots the whole frame
@@ -324,6 +328,7 @@ class CarState(CarStateBase):
     self._acc_ready_seen = False      # ACC has reached Standby (or beyond) since openpilot started
     self._acc_startup_frames = 0      # updates in a forward gear with ACC failing before it was ever ready
     self.updates = 0                  # carState updates since start (100 Hz), for the takeover hold
+    self.steady_frames = 0            # consecutive updates of driving_steadily, for a takeover while moving
     self.adas_acc_func_typ = 0        # ADAS_ACCFuncTyp: the function type of our 0x52A copy once the ADAS has taken it
 
     # Button state edge detection
@@ -372,6 +377,13 @@ class CarState(CarStateBase):
       self._params.put_bool("FiskerMadsArmed", armed)
     except Exception:
       pass
+
+  def driving_steadily(self, ret: structs.CarState, facm_sts: int) -> bool:
+    """Nothing for the car's own driver assistance to do, so the takeover's ~35 ms bus cut can't interrupt it
+    (values.TAKEOVER_STEADY_FRAMES): no braking, the wheel near straight, and no ACC, lane keeping or collision warning."""
+    return (ret.gearShifter in (GearShifter.drive, GearShifter.eco, GearShifter.sport) and not ret.standstill and not ret.brakePressed and
+            ret.aEgo > TAKEOVER_MIN_ACCEL and abs(ret.steeringAngleDeg) < TAKEOVER_MAX_STEER_ANGLE and
+            not ret.cruiseState.enabled and self.eps_lat_sts != 2 and facm_sts not in FACM_ACTIVE_STATES)
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     cp_pt = can_parsers[Bus.pt]
@@ -654,6 +666,7 @@ class CarState(CarStateBase):
     ret.cruiseState.speed = vcu_cc_speed if use_vcu else cc_speed
     ret.cruiseState.speedCluster = ret.cruiseState.speed
     self.acc_state = cc_state
+    self.steady_frames = self.steady_frames + 1 if self.driving_steadily(ret, int(adas313["ADAS_FACM_Sts"])) else 0
     if self.stop_assist:
       self.hydra_121.update(get_new_frames(cp_cam, "ADAS_0x121"))
 

@@ -3,7 +3,7 @@ from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.car.fisker.carcontroller import CarController
 from opendbc.car.fisker.carstate import CarState
 from opendbc.car.fisker.radar_interface import RADAR_HEADER, RadarInterface
-from opendbc.car.fisker.values import CANBUS, TAKEOVER_HOLD_FRAMES, CarControllerParams, FiskerSafetyFlags
+from opendbc.car.fisker.values import CANBUS, TAKEOVER_HOLD_FRAMES, TAKEOVER_STEADY_FRAMES, CarControllerParams, FiskerSafetyFlags
 
 
 class CarInterface(CarInterfaceBase):
@@ -12,9 +12,9 @@ class CarInterface(CarInterfaceBase):
   RadarInterface = RadarInterface
 
   def ready_to_take_over(self, CS: structs.CarState) -> bool:
-    # Give the ADAS time to finish starting (values.TAKEOVER_HOLD_FRAMES), then take over while stopped
+    # Give the ADAS time to finish starting (values.TAKEOVER_HOLD_FRAMES), then take over while stopped or driving steadily
     assert isinstance(self.CS, CarState)
-    return self.CS.updates >= TAKEOVER_HOLD_FRAMES and CS.standstill
+    return self.CS.updates >= TAKEOVER_HOLD_FRAMES and (CS.standstill or (CS.canValid and self.CS.steady_frames >= TAKEOVER_STEADY_FRAMES))
 
   @staticmethod
   def get_pid_accel_limits(CP, CP_SP, current_speed, cruise_speed):

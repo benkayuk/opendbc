@@ -180,11 +180,18 @@ assert not (ICC_0x52A_OVERRIDES.keys() & ICC_0x52A_PASSTHROUGH), "ICC_0x52A pass
 # our 0x52A copy when the comma took the bus over ~9 s after the start, and fault everything 3.2-3.4 s
 # later (U15B087 Loss of Communication with ICC). Taking over with the car on for minutes never did,
 # and on good starts the ADAS takes the copy within 0.6 s (ADAS_ACCFuncTyp -> 2).
-# - card keeps the panda in pass-through (the car as stock) until the car has been on this long and
-#   is stopped, as the takeover cuts the bus for ~35 ms (CarInterface.ready_to_take_over).
+# - card keeps the panda in pass-through (the car as stock) until the car has been on this long
+#   (CarInterface.ready_to_take_over).
+# - The takeover cuts the bus for ~35 ms, so it waits for a moment when the car's driver assistance has
+#   nothing to do: stopped, or driving steadily for TAKEOVER_STEADY_FRAMES (CarState.driving_steadily).
+#   Waiting for a full stop kept sunnypilot off for over 2 minutes on 8 of 19 starts (2026-12-08 to 14).
+#   Route 00000040 took over at 62 km/h without a fault.
 # - If the ADAS hasn't taken the copy this long after the first one, the carcontroller stops sending
 #   it, so the panda lets the ICC's own frame through again 0.5 s later, and tries again later.
 TAKEOVER_HOLD_FRAMES = 3000            # 30 s at 100 Hz
+TAKEOVER_STEADY_FRAMES = 100           # 1 s
+TAKEOVER_MAX_STEER_ANGLE = 10.0        # deg
+TAKEOVER_MIN_ACCEL = -1.0              # m/s^2, regen slows the car without the brake pedal
 SPOOF_ADOPT_TIMEOUT_FRAMES = 120       # 1.2 s
 SPOOF_RETRY_FRAMES = 3000              # 30 s
 

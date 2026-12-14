@@ -21,7 +21,7 @@ from opendbc.car.fisker.fiskercan import (
 )
 from opendbc.car.fisker.interface import CarInterface
 from opendbc.car.fisker.values import (CANBUS, CAR, DBC, ICC_0x52A_OVERRIDES, SPOOF_ADOPT_TIMEOUT_FRAMES, SPOOF_RETRY_FRAMES,
-                                        TAKEOVER_HOLD_FRAMES)
+                                        TAKEOVER_HOLD_FRAMES, TAKEOVER_STEADY_FRAMES)
 from opendbc.sunnypilot.car.fisker.values_ext import FiskerFlagsSP
 from opendbc.testing import parameterized
 
@@ -403,15 +403,37 @@ class TestWaitForAdas(unittest.TestCase):
     with patch.object(fiskercan, "ICC_0x52A_OVERRIDES", {**ICC_0x52A_OVERRIDES, "ICCACCFuncTyp": 0}):
       assert _spoof_ticks(_make_ci(), 1000) == list(range(0, 1000, 20))
 
-  def test_takeover_held_until_started_and_stopped(self):
+  def _takeover_ready(self, started: bool = True, steady_frames: int = TAKEOVER_STEADY_FRAMES, speed: float = 50., gear: int = 4,
+                      brake: int = 0, angle: float = 0., acc: int = 0, facm: int = 2, eps: int = 1, accel: float = 0., can_valid: bool = True) -> bool:
     CI = _make_ci()
     packer = CANPacker(DBC[CAR.FISKER_OCEAN][Bus.pt])
-    stopped = [packer.make_can_msg("ESP_0x318", CANBUS.pt, {"ESP_VehSpd": 0})]
-    moving = [packer.make_can_msg("ESP_0x318", CANBUS.pt, {"ESP_VehSpd": 30})]
-    for _ in range(TAKEOVER_HOLD_FRAMES - 1):
-      CS, _ = CI.update([(0, stopped)])
-      assert not CI.ready_to_take_over(CS)
-    CS, _ = CI.update([(0, moving)])
-    assert not CI.ready_to_take_over(CS)
-    CS, _ = CI.update([(0, stopped)])
-    assert CI.ready_to_take_over(CS)
+    msgs = [
+      packer.make_can_msg("ESP_0x318", CANBUS.pt, {"ESP_VehSpd": speed, "ESP_BrkPedlSts": brake}),
+      packer.make_can_msg("VCU_0x214", CANBUS.pt, {"VCU_GearSig": gear}),
+      packer.make_can_msg("EPS_0x1C2", CANBUS.pt, {"EPS_SteerWhlAgSig": angle, "EPS_AdasLatCtrlSts": eps, "EPS_AdasLatCtrlStsVld": 1}),
+      packer.make_can_msg("YRS_0x113", CANBUS.pt, {"YRS_LgtAcce": accel / 9.81}),
+      packer.make_can_msg("ADAS_0x313", CANBUS.cam, {"ADAS_Sts_ACC_ICC": acc, "ADAS_FACM_Sts": facm}),
+    ]
+    CI.CS.updates = TAKEOVER_HOLD_FRAMES if started else 0
+    for _ in range(steady_frames):
+      CS, _ = CI.update([(0, msgs)])
+    CS.canValid = can_valid
+    return CI.ready_to_take_over(CS)
+
+  def test_takeover_waits_for_the_adas_to_start(self):
+    assert not self._takeover_ready(started=False)
+    assert not self._takeover_ready(started=False, speed=0.)
+
+  def test_takeover_while_stopped(self):
+    # whatever the driver is doing, as before
+    assert self._takeover_ready(speed=0., steady_frames=1, brake=1, angle=200.)
+
+  def test_takeover_while_driving_steadily(self):
+    assert self._takeover_ready()
+    assert self._takeover_ready(angle=-5., accel=-0.5)
+    assert not self._takeover_ready(steady_frames=TAKEOVER_STEADY_FRAMES - 1)
+
+  def test_no_takeover_while_the_car_or_driver_is_busy(self):
+    for busy in ({"brake": 1}, {"angle": 15.}, {"angle": -15.}, {"accel": -2.}, {"gear": 2}, {"acc": 3}, {"facm": 4}, {"eps": 2}, {"can_valid": False}):
+      with self.subTest(busy):
+        assert not self._takeover_ready(**busy)
