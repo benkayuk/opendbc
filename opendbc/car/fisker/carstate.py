@@ -1,6 +1,9 @@
 
+import math
+from collections import deque
+
 from opendbc.can import CANDefine, CANParser
-from opendbc.car import Bus, structs
+from opendbc.car import DT_CTRL, Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
 from opendbc.sunnypilot.car.fisker.values_ext import FiskerFlagsSP
@@ -15,7 +18,9 @@ from opendbc.car.fisker.values import (
   OVERRIDE_HANDS_OFF_TORQUE,
   OVERRIDE_HANDS_OFF_TRIP_FRAMES,
   OVERRIDE_HANDS_ON_TORQUE,
+  OVERRIDE_RATE_FRAMES,
   OVERRIDE_RELEASE_FRAMES,
+  OVERRIDE_RELEASE_MAX_RATE,
   OVERRIDE_RELEASE_TORQUE,
   OVERRIDE_STEER_TORQUE,
   OVERRIDE_TRIP_FRAMES,
@@ -294,6 +299,7 @@ class CarState(CarStateBase):
     self.hands_off_wheel = False
     self._hod_last_on_nanos = 0
     self._last_takeover_nanos = 0       # last frame a torque takeover was latched
+    self._recent_angles = deque(maxlen=OVERRIDE_RATE_FRAMES + 1)   # wheel angle, for the release's stillness check
     # The EPS's own intervention bit (~6.5 Nm), apart from our torque takeover
     self.eps_driver_intervening = False
     # The takeover torque, set live by card from FiskerOverrideTorque (the OceanScape takeover slider). inf hands the
@@ -450,6 +456,13 @@ class CarState(CarStateBase):
     # it lowers the trip to OVERRIDE_HANDS_ON_TORQUE for an easier, smoother takeover.
     self._update_hands_on(cp_pt)
     tq = abs(ret.steeringTorque)
+    angle = ret.steeringAngleDeg
+    if math.isfinite(angle):
+      self._recent_angles.append(angle)
+    wheel_rate = 0.0
+    if len(self._recent_angles) > 1:
+      wheel_rate = (self._recent_angles[-1] - self._recent_angles[0]) / ((len(self._recent_angles) - 1) * DT_CTRL)
+    wheel_still = abs(wheel_rate) < OVERRIDE_RELEASE_MAX_RATE
     hands_off_torque = max(self.override_torque, OVERRIDE_HANDS_OFF_TORQUE)
     trip_torque = min(self.override_torque, OVERRIDE_HANDS_ON_TORQUE) if self.hands_on_wheel else self.override_torque
     self._torque_override_trip_frames_hands_off = self._torque_override_trip_frames_hands_off + 1 if tq > hands_off_torque else 0
@@ -463,7 +476,7 @@ class CarState(CarStateBase):
       if trip:
         self._torque_override_latch = True
     elif self._torque_override_latch:
-      if tq < OVERRIDE_RELEASE_TORQUE:
+      if tq < OVERRIDE_RELEASE_TORQUE and wheel_still:
         self._torque_override_release_frames += 1
         if self._torque_override_release_frames >= OVERRIDE_RELEASE_FRAMES:
           self._torque_override_latch = False

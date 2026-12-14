@@ -12,7 +12,7 @@ from opendbc.car.fisker.interface import CarInterface
 from opendbc.car.fisker.values import (ANGLE_OVERRIDE_DEG, ANGLE_OVERRIDE_HANDS_OFF_FRAMES, ANGLE_OVERRIDE_RELEASE_DEG, CANBUS, CAR,
                                         DBC, HOD_AFTER_TAKEOVER, HOD_STALE,
                                         OVERRIDE_HANDS_OFF_TORQUE, OVERRIDE_HANDS_OFF_TRIP_FRAMES, OVERRIDE_HANDS_ON_TORQUE,
-                                        OVERRIDE_RELEASE_FRAMES, OVERRIDE_RELEASE_TORQUE,
+                                        OVERRIDE_RATE_FRAMES, OVERRIDE_RELEASE_FRAMES, OVERRIDE_RELEASE_TORQUE,
                                         OVERRIDE_STEER_TORQUE, OVERRIDE_TRIP_FRAMES, RELEASE_RAMP_FRAMES, RELEASE_RAMP_MAX_TORQUE,
                                         RESUME_BLEND_FRAMES, STEER_BIAS_MAX,
                                         STEER_BIAS_MIN_SPEED, STEER_GIVE_DEADBAND, STEER_GIVE_MAX)
@@ -334,10 +334,12 @@ class TestSteeringHandover(unittest.TestCase):
     packer = CANPacker(DBC[CAR.FISKER_OCEAN][Bus.pt])
     clock = {'ns': 10**9, 'hod_ns': 0}
 
-    def intervening(nm, hod=None):
+    def intervening(nm, hod=None, angle=None):
       clock['ns'] += 10**7
       frames = [packer.make_can_msg('EPS_0x1C4', CANBUS.pt, {
         'EPS_DrvrSteerTq': abs(nm), 'EPS_DrvrSteerTqDir': 1 if nm < 0 else 0, 'EPS_DrvrIntvSteerWhlVld': 1})]
+      if angle is not None:
+        frames.append(packer.make_can_msg('EPS_0x1C2', CANBUS.pt, {'EPS_SteerWhlAgSig': angle}))
       if hod is not None and clock['ns'] - clock['hod_ns'] >= 2 * 10**8:
         frames.append(packer.make_can_msg('HOD_LINADAS_A_01', CANBUS.pt, {'HOD_Detection': hod}))
         clock['hod_ns'] = clock['ns']
@@ -386,6 +388,21 @@ class TestSteeringHandover(unittest.TestCase):
       intervening(0.0)
     assert intervening(OVERRIDE_STEER_TORQUE - 0.5)
     assert not intervening(0.0)
+
+  def test_no_release_while_wheel_turning(self):
+    # Steering back through centre by hand, torque drops near zero while the wheel still turns: keep yielding
+    # until the wheel is nearly still (the 12 o'clock notch, route 88).
+    cs, intervening = self._takeover_feed()
+    angle = 20.0
+    for _ in range(OVERRIDE_TRIP_FRAMES + 2):
+      intervening(OVERRIDE_STEER_TORQUE + 0.5, angle=angle)
+    assert cs.driver_intervening
+    for _ in range(40):                    # 30 deg/s back toward centre, hands light on the wheel
+      angle -= 0.3
+      assert intervening(0.1, angle=angle)
+    for _ in range(OVERRIDE_RATE_FRAMES + OVERRIDE_RELEASE_FRAMES + 2):
+      intervening(0.1, angle=angle)
+    assert not cs.driver_intervening
 
   def test_late_hands_on_reading_trips_at_once(self):
     # A real grab lands before the sensor reports it: once it does, the push already held counts.

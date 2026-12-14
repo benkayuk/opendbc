@@ -274,7 +274,14 @@ OVERRIDE_RELEASE_TORQUE = 0.5  # Nm — resume gate (above the ~0.3 Nm hands-off
 # Torque between OVERRIDE_RELEASE_TORQUE and the trip neither counts toward the release nor restarts it: when the
 # driver lets go mid-corner the self-centering wheel drags the hand and the column briefly reads 1-1.5 Nm, which
 # used to restart the count while the wheel unwound 20 deg (route 81, 2026-12-11).
-OVERRIDE_RELEASE_FRAMES = 5    # ~0.05 s: was 0.25 s, then 0.1 s; the wheel runs back toward center while we wait
+# Only frames with the wheel nearly still (under OVERRIDE_RELEASE_MAX_RATE over the last
+# OVERRIDE_RATE_FRAMES) count. Steering back through centre by hand, the column torque drops near zero for
+# ~0.1 s while the wheel is still turning; resuming then held the wheel against the driver until they
+# pushed through again: the notch at 12 o'clock (route 88, 2026-12-14: 104 of 148 resumes were retripped
+# within 1.5 s, 69 of them with the wheel turning faster than 10 deg/s when we took it).
+OVERRIDE_RELEASE_FRAMES = 10   # ~0.1 s
+OVERRIDE_RELEASE_MAX_RATE = 10.0   # deg/s
+OVERRIDE_RATE_FRAMES = 10          # ~0.1 s
 
 # Hands-on wheel sensor (capacitive, HOD_LINADAS_A_01 0x387, ~5 Hz). It reports a grab 0.2-0.4 s after
 # the hand lands, so "hands on" is held for HOD_HANDS_ON_HOLD after the last hands-on frame, and a
