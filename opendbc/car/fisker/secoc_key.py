@@ -31,6 +31,11 @@ SECOC_NODES = (
 )
 PROBE_TIMEOUT = 2.0
 
+# Onboarding fallbacks when the MRR does not answer: the corner radars, which hold
+# the same vehicle key. ADAS and FCM are left out because they refuse EFF5.
+FALLBACK_NODES = tuple(n for n in SECOC_NODES if n[0].startswith("CMRR"))
+FALLBACK_TIMEOUT = 1.5
+
 
 def _read_eff5(can_recv: CanRecvCallable, can_send: CanSendCallable,
                req_addr: int, resp_addr: int, timeout: float) -> tuple[str, bytes | None]:
@@ -82,11 +87,21 @@ def _read_eff5(can_recv: CanRecvCallable, can_send: CanSendCallable,
 
 
 def recover_secoc_key(can_recv: CanRecvCallable, can_send: CanSendCallable) -> bytes | None:
-  """Read exactly 16 bytes from the MRR's DID EFF5; GW-sync verification remains
-  mandatory. No session changes or retries."""
+  """Read exactly 16 bytes from DID EFF5, MRR first, then each corner radar; GW-sync
+  verification remains mandatory. One request per node, no session changes.
+
+  Probed on a 3.1.1 car (Dec 2026): the MRR and all four corner radars return the
+  same vehicle key, while ADAS and FCM refuse EFF5, so a dead MRR no longer blocks
+  onboarding as long as one corner radar answers.
+  """
   status, value = _read_eff5(can_recv, can_send, RADAR_ADDR, RESPONSE_ADDR, RECOVERY_TIMEOUT)
   if status == "key":
     return value
+  for name, req_addr, resp_addr in FALLBACK_NODES:
+    status, value = _read_eff5(can_recv, can_send, req_addr, resp_addr, FALLBACK_TIMEOUT)
+    if status == "key":
+      carlog.warning(f"Fisker SecOC key read from {name}; MRR did not answer")
+      return value
   carlog.warning("Fisker SecOC recovery failed; controls remain unavailable")
   return None
 

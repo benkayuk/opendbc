@@ -27,7 +27,8 @@ class Radar:
   def send(self, messages):
     self.sent.extend(messages)
     for addr, data, bus in messages:
-      assert (addr, bus) == (0x781, 0)
+      if (addr, bus) != (0x781, 0):
+        continue  # only the MRR answers here; corner-radar fallbacks stay silent
       if data[:4] == b'\x03\x22\xef\xf5':
         if self.pending:
           self.queue.append(CanData(0x789, b'\x03\x7f\x22\x78\x00\x00\x00\x00', self.bus))
@@ -41,7 +42,8 @@ class Radar:
 class TestSecocRecovery(unittest.TestCase):
   def recover(self, radar):
     # Exercise the actual ISO-TP implementation, with a short deadline for failures.
-    with patch('opendbc.car.fisker.secoc_key.RECOVERY_TIMEOUT', 0.05):
+    with patch('opendbc.car.fisker.secoc_key.RECOVERY_TIMEOUT', 0.05), \
+         patch('opendbc.car.fisker.secoc_key.FALLBACK_TIMEOUT', 0.02):
       return recover_secoc_key(radar.recv, radar.send)
 
   def test_pending_multiframe_and_flow_control(self):
@@ -85,7 +87,8 @@ class TestSecocRecovery(unittest.TestCase):
 
 
 def recover_secoc_key_with_deadline(frames):
-  with patch('opendbc.car.fisker.secoc_key.RECOVERY_TIMEOUT', 0.02):
+  with patch('opendbc.car.fisker.secoc_key.RECOVERY_TIMEOUT', 0.02), \
+       patch('opendbc.car.fisker.secoc_key.FALLBACK_TIMEOUT', 0.02):
     return recover_secoc_key(lambda **kwargs: [frames], lambda msgs: None)
 
 
@@ -122,6 +125,26 @@ class Bus:
         payload = self.payloads.pop(resp)
         for seq, offset in enumerate(range(6, len(payload), 7), 1):
           self.queue.append(CanData(resp, (bytes([0x20 | seq]) + payload[offset:offset + 7]).ljust(8, b'\x00'), 0))
+
+
+class TestSecocFallback(unittest.TestCase):
+  def recover(self, plan):
+    bus = Bus(plan)
+    with patch('opendbc.car.fisker.secoc_key.RECOVERY_TIMEOUT', 0.05), \
+         patch('opendbc.car.fisker.secoc_key.FALLBACK_TIMEOUT', 0.05):
+      return recover_secoc_key(bus.recv, bus.send)
+
+  def test_mrr_first(self):
+    self.assertEqual(self.recover({0x789: ('key', KEY), 0x78A: ('key', OTHER)}), KEY)
+
+  def test_dead_mrr_uses_corner_radar(self):
+    self.assertEqual(self.recover({0x79E: ('key', KEY)}), KEY)  # only CMRR_RL answers
+
+  def test_refusing_corner_radar_is_skipped(self):
+    self.assertEqual(self.recover({0x78A: ('refuse', None), 0x79C: ('key', KEY)}), KEY)
+
+  def test_adas_and_fcm_never_used(self):
+    self.assertIsNone(self.recover({0x7AE: ('key', KEY), 0x788: ('key', KEY)}))
 
 
 class TestSecocProbe(unittest.TestCase):
