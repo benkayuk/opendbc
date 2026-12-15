@@ -276,7 +276,7 @@ class TestFiskerSteerBaselineResync(unittest.TestCase):
     for _ in range(5):
       self._meas(40.0)
     # Baseline now sits at the measured angle, not a stale 0, so a re-engage near +40 passes.
-    self.assertEqual(self.safety.get_desired_angle_last(), int(40.0 * 16))
+    self.assertEqual(self.safety.safety_a.state.desired_angle_last, int(40.0 * 16))
 
 
 class TestFiskerCanIgnition(unittest.TestCase):
@@ -297,7 +297,7 @@ class TestFiskerCanIgnition(unittest.TestCase):
   def test_ignition_on(self):
     for pwr_mod in range(8):
       with self.subTest(pwr_mod=pwr_mod):
-        self.safety.set_ignition_can(False)
+        self.safety.ignition_can_reset()
         self.safety.ignition_can_hook(self._msg(pwr_mod))
         self.assertEqual(self.safety.get_ignition_can(), pwr_mod == self.PWR_MOD_RUN)
 
@@ -319,7 +319,7 @@ class TestFiskerCanIgnition(unittest.TestCase):
   def test_other_buses_and_lengths_ignored(self):
     for bus, length in ((1, 8), (2, 8), (0, 16)):
       with self.subTest(bus=bus, length=length):
-        self.safety.set_ignition_can(False)
+        self.safety.ignition_can_reset()
         self.safety.ignition_can_hook(self._msg(self.PWR_MOD_RUN, bus=bus, length=length))
         self.assertFalse(self.safety.get_ignition_can())
 

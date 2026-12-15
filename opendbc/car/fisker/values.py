@@ -33,7 +33,6 @@ class CAR(Platforms):
   FISKER_OCEAN = FiskerPlatformConfig(
     [FiskerCarDocs("Fisker Ocean 2023-24")],
     CarSpecs(
-      mass=2410.,                # Ocean Extreme curb + typical equipment
       wheelbase=2.921,           # 2921 mm per published Ocean data sheet (was 2.99,
                                  # made the yaw model expect slower turn-in and
                                  # caused MPC to over-command angle on curve entry)
