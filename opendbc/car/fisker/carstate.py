@@ -76,8 +76,9 @@ def get_new_frames(cp: CANParser, msg: str) -> list[dict[str, float]]:
 
 # The ADAS won't engage ACC from a stop or a crawl: on route 00000028 East at 2.2 km/h and North at
 # 0 and 4.2 km/h did nothing, while North at 12.7 and East at 10.4 km/h engaged. Below this speed, with
-# ACC not engaged, East is the steering toggle instead of a request the car would ignore.
-EAST_SLOW_MAX_SPEED = 4.0 * CV.KPH_TO_MS
+# ACC not engaged, East is the steering toggle instead of a request the car would ignore. 4 km/h was too
+# low: on route 0000008a East at 6.6, 5.7 and 4.7 km/h, slowing with steering on, did nothing at all.
+EAST_SLOW_MAX_SPEED = 8.0 * CV.KPH_TO_MS
 
 
 def _is_pressed(sig: str, cur: int) -> bool:

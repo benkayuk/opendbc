@@ -216,6 +216,8 @@ class TestCarstate(unittest.TestCase):
   @parameterized("mads_enabled,speed_kph,expected,armed", [
     (True, 0.0, "lkas", False),        # stopped, ACC dropped by the brake, steering on: East turns steering off
     (False, 0.0, "lkas", True),        # stopped, steering off: East turns it on (the car won't engage ACC here)
+    (True, 6.6, "lkas", False),        # crawling (route 0000008a): still too slow for the car's ACC
+    (True, 12.0, "mainCruise", True),  # fast enough for ACC: East asks the car for it
     (True, 30.0, "mainCruise", True),  # moving: unchanged, East asks the car for ACC
     (False, 30.0, "mainCruise", True),
   ])
