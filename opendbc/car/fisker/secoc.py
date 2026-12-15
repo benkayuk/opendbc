@@ -40,23 +40,31 @@ def _dbl(block: int) -> int:
 _cmac_cache: dict[bytes, tuple] = {}
 
 
+def _cmac_ctx(key: bytes) -> tuple:
+  ctx = _cmac_cache.get(key)
+  if ctx is None:
+    ecb = AES.new(key, AES.MODE_ECB)
+    k1 = _dbl(int.from_bytes(ecb.encrypt(bytes(16)), "big"))
+    ctx = _cmac_cache[key] = (ecb, k1, _dbl(k1))
+  return ctx
+
+
+def _cmac_block(ctx: tuple, data: bytes) -> bytes:
+  """The one block AES encrypts for the CMAC of data (at most 16 bytes)."""
+  _ecb, k1, k2 = ctx
+  if len(data) == 16:
+    return (int.from_bytes(data, "big") ^ k1).to_bytes(16, "big")
+  padded = data + b"\x80" + bytes(15 - len(data))
+  return (int.from_bytes(padded, "big") ^ k2).to_bytes(16, "big")
+
+
 def _cmac24(key: bytes, data: bytes) -> bytes:
   if len(data) > 16:
     c = CMAC.new(key, ciphermod=AES)
     c.update(data)
     return c.digest()[:3]
-  ctx = _cmac_cache.get(key)
-  if ctx is None:
-    ecb = AES.new(key, AES.MODE_ECB)
-    k1 = _dbl(int.from_bytes(ecb.encrypt(bytes(16)), "big"))
-    ctx = _cmac_cache[key] = (ecb, k1.to_bytes(16, "big"), _dbl(k1).to_bytes(16, "big"))
-  ecb, k1, k2 = ctx
-  if len(data) == 16:
-    block = bytes(a ^ b for a, b in zip(data, k1, strict=True))
-  else:
-    padded = data + b"\x80" + bytes(15 - len(data))
-    block = bytes(a ^ b for a, b in zip(padded, k2, strict=True))
-  return ecb.encrypt(block)[:3]   # 24 most-significant bits
+  ctx = _cmac_ctx(key)
+  return ctx[0].encrypt(_cmac_block(ctx, data))[:3]   # 24 most-significant bits
 
 
 def build_freshness(trip: int, reset: int, msg_counter: int) -> bytes:
@@ -92,6 +100,28 @@ def stamp_secoc(key: bytes, can_id: int, frame8: bytes, trip: int, reset: int, m
   buf[4] = wire_freshness_byte(msg_counter, reset)
   buf[5:8] = secoc_mac(key, can_id, bytes(buf[0:4]), trip, reset, msg_counter)
   return bytes(buf)
+
+
+def stamp_secoc_many(key: bytes, can_id: int, frames: list[tuple[bytes, int, int, int]]) -> list[bytes]:
+  """stamp_secoc for many (frame8, trip, reset, msg_counter) at once, with one AES call for all of
+  their MACs (ECB encrypts each block on its own). Same bytes as stamp_secoc on each; the
+  candidate windows stamp 11-29 frames a tick on the control core, and the per-call cost of
+  the AES wrapper was most of each MAC."""
+  ctx = _cmac_ctx(key)
+  bufs = []
+  blocks = bytearray()
+  for frame8, trip, reset, msg_counter in frames:
+    buf = bytearray(frame8[:8].ljust(8, b"\x00"))
+    buf[4] = wire_freshness_byte(msg_counter, reset)
+    to_auth = struct.pack(">H", can_id & 0xFFFF) + bytes(buf[0:4]) + build_freshness(trip, reset, msg_counter)
+    blocks += _cmac_block(ctx, to_auth)   # always 14 bytes, one block
+    bufs.append(buf)
+  enc = ctx[0].encrypt(bytes(blocks)) if blocks else b""
+  out = []
+  for i, buf in enumerate(bufs):
+    buf[5:8] = enc[16 * i:16 * i + 3]
+    out.append(bytes(buf))
+  return out
 
 
 # ---- GW freshness-sync message (0x20) -------------------------------------

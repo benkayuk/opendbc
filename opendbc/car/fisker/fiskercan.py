@@ -55,15 +55,23 @@ def fisker_plain_checksum(addr: int, data: bytes) -> int:
   return _crc8_j1850(crc_input)
 
 
+def _crc8_byte(crc: int) -> int:
+  for _ in range(8):
+    crc = ((crc << 1) ^ 0x1D) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
+  return crc
+
+
+_CRC8_TABLE = bytes(_crc8_byte(i) for i in range(256))
+
+
 def _crc8_j1850(buf: bytes) -> int:
   """SAE-J1850 CRC-8 (poly=0x1D, init=0, xorout=0), reflected form matching
   fisker_plain_checksum's inner loop. Broken out for the ICC spoof helpers so
-  they can compute checksum deltas without needing the per-address data_id."""
+  they can compute checksum deltas without needing the per-address data_id.
+  Table-driven: it runs for every candidate frame card stamps, ~1300 a second."""
   crc = 0
   for b in buf:
-    crc ^= b
-    for _ in range(8):
-      crc = ((crc << 1) ^ 0x1D) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
+    crc = _CRC8_TABLE[crc ^ b]
   return crc
 
 

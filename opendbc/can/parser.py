@@ -44,11 +44,26 @@ class MessageState:
   counter_fail: int = 0
   first_seen_nanos: int = 0
   last_warning_log_nanos: int = 0
+  _extract_cache: dict[int, list[tuple[bool, int, int]] | None] = field(default_factory=dict)
 
   def rate_limited_log(self, last_update_nanos: int, msg: str) -> None:
     if (last_update_nanos - self.last_warning_log_nanos) >= 1_000_000_000:
       carlog.warning(f"CANParser: {hex(self.address)} {self.name} {msg}")
       self.last_warning_log_nanos = last_update_nanos
+
+  def _extractors(self, length: int) -> list[tuple[bool, int, int]] | None:
+    """Per signal (big endian, shift, mask) to read it from the whole frame as one int, for a frame of
+    this length. None if a signal runs past the end of such a frame (get_raw_value handles that case)."""
+    if length not in self._extract_cache:
+      ext: list[tuple[bool, int, int]] | None = []
+      for sig in self.signals:
+        if sig.size <= 0 or max(sig.msb, sig.lsb) // 8 >= length:
+          ext = None
+          break
+        shift = sig.lsb if sig.is_little_endian else (length - 1 - sig.lsb // 8) * 8 + sig.lsb % 8
+        ext.append((not sig.is_little_endian, shift, (1 << sig.size) - 1))
+      self._extract_cache[length] = ext
+    return self._extract_cache[length]
 
   def parse(self, nanos: int, dat: bytes) -> bool:
     tmp_vals: list[float] = [0.0] * len(self.signals)
@@ -58,8 +73,18 @@ class MessageState:
     if self.first_seen_nanos == 0:
       self.first_seen_nanos = nanos
 
+    # read the frame as one int each way once, then each signal is a shift and a mask
+    ext = self._extractors(len(dat))
+    if ext is not None:
+      as_le = int.from_bytes(dat, "little")
+      as_be = int.from_bytes(dat, "big")
+
     for i, sig in enumerate(self.signals):
-      tmp = get_raw_value(dat, sig)
+      if ext is not None:
+        big, shift, mask = ext[i]
+        tmp = ((as_be if big else as_le) >> shift) & mask
+      else:
+        tmp = get_raw_value(dat, sig)
       if sig.is_signed:
         tmp -= ((tmp >> (sig.size - 1)) & 0x1) * (1 << sig.size)
 
@@ -136,6 +161,7 @@ class CANParser:
     self.ts_nanos: dict[int | str, dict[str, int]] = {}
     self.addresses: set[int] = set()
     self.message_states: dict[int, MessageState] = {}
+    self._vl_all_dirty: set[int] = set()
 
     for name_or_addr, freq in messages:
       if isinstance(name_or_addr, numbers.Number):
@@ -217,11 +243,13 @@ class CANParser:
     if strings and not isinstance(strings[0], list | tuple):
       strings = [strings]
 
-    for addr in self.addresses:
-      for k in self.vl_all[addr]:
-        self.vl_all[addr][k].clear()
+    # only messages parsed last call have anything in vl_all to clear
+    for addr in self._vl_all_dirty:
+      for v in self.vl_all[addr].values():
+        v.clear()
 
     updated_addrs: set[int] = set()
+    self._vl_all_dirty = updated_addrs
     for entry in strings:
       t = entry[0]
       frames = entry[1]

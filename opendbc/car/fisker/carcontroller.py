@@ -9,7 +9,7 @@ from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.lateral import apply_std_steer_angle_limits
 
 from opendbc.car.fisker.fiskercan import FiskerCAN
-from opendbc.car.fisker.secoc import stamp_secoc, sync_mac
+from opendbc.car.fisker.secoc import stamp_secoc, stamp_secoc_many, sync_mac
 from opendbc.car.fisker.stop_assist import StopAssist
 from opendbc.car.fisker.values import (ANGLE_OVERRIDE_AUTO_RELEASE_MAX, ANGLE_OVERRIDE_DEG, ANGLE_OVERRIDE_HANDS_OFF_FRAMES,
                                         ANGLE_OVERRIDE_RELEASE_DEG, ANGLE_OVERRIDE_WINDOW,
@@ -422,9 +422,10 @@ class CarController(CarControllerBase):
     if stop_accel is None:
       return
     accel_base = self.fcan.create_accel_command(stop_accel, True, 0)
-    for secoc_k, alive_k, reset_k in lat_candidates(hydra.full_ctr, hydra.alive, oem_reset_value(reset, hydra.reset_flag)):
-      accel_msg = self.fcan.accel_command_with_alive(accel_base, alive_k)
-      _addr, stamped, _bus = self._stamp(accel_msg, ACCEL_CAN_ID, trip, reset_k, secoc_k)
+    cands = lat_candidates(hydra.full_ctr, hydra.alive, oem_reset_value(reset, hydra.reset_flag))
+    frames = [(self.fcan.accel_command_with_alive(accel_base, alive_k)[1], trip, reset_k, secoc_k)
+              for secoc_k, alive_k, reset_k in cands]
+    for stamped in stamp_secoc_many(self.secoc_key, ACCEL_CAN_ID, frames):
       can_sends.append((ACCEL_CANDIDATE_ADDR, stamped, LAT_CANDIDATE_BUS))
 
   def _resume_start(self, wheel: float, plan: float) -> float:
@@ -858,9 +859,11 @@ class CarController(CarControllerBase):
       oem_reset = oem_reset_value(reset, int(CS.oem_1d0_reset_flag))
       # The angle is the same for every candidate, so pack it once and only redo alive + checksum.
       steer_base = self.fcan.create_steering_control(self.apply_angle_last, 0)
-      for secoc_k, alive_k, reset_k in lat_candidates(int(CS.oem_1d0_secoc_full_ctr), int(CS.oem_1d0_alive), oem_reset):
-        steer_msg = self.fcan.steering_control_with_alive(steer_base, alive_k)
-        _addr, stamped, _bus = self._stamp(steer_msg, STEER_CAN_ID, trip, reset_k, secoc_k)
+      # All candidates' MACs go through AES in one call (stamp_secoc_many).
+      cands = lat_candidates(int(CS.oem_1d0_secoc_full_ctr), int(CS.oem_1d0_alive), oem_reset)
+      frames = [(self.fcan.steering_control_with_alive(steer_base, alive_k)[1], trip, reset_k, secoc_k)
+                for secoc_k, alive_k, reset_k in cands]
+      for stamped in stamp_secoc_many(self.secoc_key, STEER_CAN_ID, frames):
         can_sends.append((LAT_CANDIDATE_ADDR, stamped, LAT_CANDIDATE_BUS))
       can_sends.append(self.fcan.create_lat_control(lat_active_wire, self.alive_1c0,
                                                     driver_override=CS.driver_intervening,
