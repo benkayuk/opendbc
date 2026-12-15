@@ -2,7 +2,7 @@
 """
 Right roller press = resume ACC at the last set speed (MFS_0x514, bus 0 -> ADAS).
 
-The car does nothing with MFS_RiRollPress. A press with ACC not engaged, moving at 12 km/h or more and off the
+The car does nothing with MFS_RiRollPress. A press with ACC engaged reaches the ADAS as North (cancel). One with ACC not engaged, moving at 12 km/h or more and off the
 brake, reaches the ADAS as a short North press (ACC only), then, once ACC is engaged, as roller clicks until the
 set speed (ADAS_AccTrgSpdDisp, 0x31C) is back to the last one ACC had while engaged.
 """
@@ -111,12 +111,27 @@ class TestFiskerRollResume(unittest.TestCase):
     outs = self._run(30)
     self.assertFalse(any(o["north"] or o["up"] for o in outs))
 
-  def test_nothing_while_engaged(self):
-    self._drive_at(40)
+  def test_press_while_engaged_cancels(self):
     self._acc(ACC_ACTIVE)
     self._set(30)
-    outs = self._run(30)
-    self.assertFalse(any(o["north"] or o["up"] for o in outs))
+    outs = [_out(self._fwd(_0x514(press=p))) for p in (1, 1, 1, 0, 0)]
+    self.assertEqual([o["north"] for o in outs], [1, 1, 1, 0, 0])
+    self.assertFalse(any(o["up"] or o["dn"] for o in outs))
+    # ACC dropping mid-press doesn't turn the rest of it into a resume
+    self._fwd(_0x514(press=1))
+    self._acc(ACC_STANDBY)
+    self.assertEqual(_out(self._fwd(_0x514(press=1)))["north"], 1)
+    self.assertEqual(_out(self._fwd(_0x514()))["north"], 0)
+
+  def test_cancel_then_resume(self):
+    self._drive_at(40)
+    self._acc(ACC_ACTIVE)
+    self._set(40)
+    self._fwd(_0x514(press=1))
+    self._fwd(_0x514())
+    self._acc(ACC_STANDBY)
+    self._run(60)
+    self.assertEqual(self.set, 40)
 
   def test_nothing_when_slow_or_braking(self):
     self._drive_at(40)

@@ -522,7 +522,7 @@ static bool fisker_hold_south(CANPacket_t *to_send) {
   return modified;
 }
 
-// ---- Right roller press = resume ACC at the last set speed (0x514, bus 0 -> ADAS) ---------
+// ---- Right roller press = resume ACC at the last set speed, or cancel it (0x514, bus 0 -> ADAS)
 // The car does nothing with MFS_RiRollPress, and engaging ACC never brings back the speed it
 // was set to (route 0000008a: engaged at ~29 mph, set 21 mph). A press with ACC not engaged,
 // at FISKER_RESUME_MIN_SPEED or more and off the brake, is sent on as a North press (ACC only,
@@ -530,6 +530,8 @@ static bool fisker_hold_south(CANPacket_t *to_send) {
 // one unit of the set speed, ~0.1 s to take; route 0000008a) until the set speed is back to
 // the last one ACC had while engaged this drive. Braking, ACC dropping or any other right-side
 // button ends it at once, and it gives up if ACC doesn't engage within FISKER_RESUME_ENGAGE_FRAMES.
+// A press that starts with ACC engaged reaches the ADAS as North for as long as it is held, which
+// cancels ACC (steering, like after braking, stays as it is).
 #define FISKER_RESUME_MIN_SPEED       (12.0f * KPH_TO_MS)   // the ADAS refuses ACC below ~10 km/h
 #define FISKER_RESUME_NORTH_FRAMES    2U                    // 0x514 is 20 Hz
 #define FISKER_RESUME_ENGAGE_FRAMES   20U                   // 1 s for ACC to engage
@@ -543,6 +545,7 @@ static bool fisker_hold_south(CANPacket_t *to_send) {
 static uint8_t fisker_set_speed = 255U;    // ADAS_AccTrgSpdDisp (0x31C), 255 = none
 static uint8_t fisker_last_set = 0U;       // the last set speed while engaged, 0 = none yet
 static bool fisker_roll_press_prev = false;
+static bool fisker_roll_cancel = false;    // the current press started with ACC engaged
 static uint8_t fisker_resume = FISKER_RESUME_IDLE;
 static uint8_t fisker_resume_frames = 0U;
 static uint8_t fisker_resume_clicks = 0U;  // clicks left in this round
@@ -579,6 +582,17 @@ static bool fisker_roll_resume(CANPacket_t *to_send) {
   bool rising = press && !fisker_roll_press_prev;
   fisker_roll_press_prev = press;
   bool modified = false;
+
+  if (rising) {
+    fisker_roll_cancel = cruise_engaged_prev && (fisker_resume == FISKER_RESUME_IDLE);
+  } else if (!press) {
+    fisker_roll_cancel = false;
+  } else {
+  }
+  if (fisker_roll_cancel) {
+    to_send->data[3] = (uint8_t)((to_send->data[3] & 0x9FU) | 0x20U);    // MFS_RiBtnNorth = 1 (Pressed)
+    return true;
+  }
 
   if (fisker_resume != FISKER_RESUME_IDLE) {
     bool engaging = fisker_resume == FISKER_RESUME_ENGAGE;
@@ -1033,6 +1047,7 @@ static safety_config fisker_init(uint16_t param) {
   fisker_set_speed = 255U;
   fisker_last_set = 0U;
   fisker_roll_press_prev = false;
+  fisker_roll_cancel = false;
   fisker_resume = FISKER_RESUME_IDLE;
   fisker_resume_frames = 0U;
   fisker_resume_clicks = 0U;
