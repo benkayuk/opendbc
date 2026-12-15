@@ -313,6 +313,10 @@ HOD_AFTER_TAKEOVER = 2.0              # s
 # would keep handing the wheel over. Ben drove at 1.0 Nm (slider) on 2026-12-15 and found it fine, still with
 # some initial fight, so it is now the default.
 OVERRIDE_HANDS_ON_TORQUE = 1.0        # Nm
+# ...held for OVERRIDE_HANDS_ON_TRIP_FRAMES. Route 8a (2026-12-15, slider 1.0 Nm): the 0.1 s count plus the
+# 0.15 s release hold kept the wheel rigid ~0.3 s from the start of a push, while torque built to ~2.2 Nm:
+# the "initial fight". A bump's spike is shorter than this, and with hands on a false trip costs little.
+OVERRIDE_HANDS_ON_TRIP_FRAMES = 5     # ~0.05 s
 
 # Steering give: with hands on the wheel, torque past STEER_GIVE_DEADBAND moves the commanded angle
 # the way the driver pushes, STEER_GIVE_RATE deg/s per Nm over the deadband, so the wheel yields

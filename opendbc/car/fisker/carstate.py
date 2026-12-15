@@ -18,6 +18,7 @@ from opendbc.car.fisker.values import (
   OVERRIDE_HANDS_OFF_TORQUE,
   OVERRIDE_HANDS_OFF_TRIP_FRAMES,
   OVERRIDE_HANDS_ON_TORQUE,
+  OVERRIDE_HANDS_ON_TRIP_FRAMES,
   OVERRIDE_RATE_FRAMES,
   OVERRIDE_RELEASE_FRAMES,
   OVERRIDE_RELEASE_MAX_RATE,
@@ -484,7 +485,8 @@ class CarState(CarStateBase):
       if self.hands_off_wheel:
         trip = self._torque_override_trip_frames_hands_off >= OVERRIDE_HANDS_OFF_TRIP_FRAMES
       else:
-        trip = self._torque_override_trip_frames >= OVERRIDE_TRIP_FRAMES
+        trip_frames = OVERRIDE_HANDS_ON_TRIP_FRAMES if self.hands_on_wheel else OVERRIDE_TRIP_FRAMES
+        trip = self._torque_override_trip_frames >= trip_frames
       if trip:
         self._torque_override_latch = True
     elif self._torque_override_latch:

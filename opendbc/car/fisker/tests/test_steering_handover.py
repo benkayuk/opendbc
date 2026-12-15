@@ -11,7 +11,8 @@ from opendbc.car.fisker.carstate import CarState
 from opendbc.car.fisker.interface import CarInterface
 from opendbc.car.fisker.values import (ANGLE_OVERRIDE_DEG, ANGLE_OVERRIDE_HANDS_OFF_FRAMES, ANGLE_OVERRIDE_RELEASE_DEG, CANBUS, CAR,
                                         DBC, HOD_AFTER_TAKEOVER, HOD_STALE,
-                                        OVERRIDE_HANDS_OFF_TORQUE, OVERRIDE_HANDS_OFF_TRIP_FRAMES, OVERRIDE_HANDS_ON_TORQUE,
+                                        OVERRIDE_HANDS_OFF_TORQUE, OVERRIDE_HANDS_OFF_TRIP_FRAMES,
+                                        OVERRIDE_HANDS_ON_TORQUE, OVERRIDE_HANDS_ON_TRIP_FRAMES,
                                         OVERRIDE_RATE_FRAMES, OVERRIDE_RELEASE_FRAMES, OVERRIDE_RELEASE_TORQUE,
                                         OVERRIDE_STEER_TORQUE, OVERRIDE_TRIP_FRAMES, RELEASE_RAMP_FRAMES, RELEASE_RAMP_MAX_TORQUE,
                                         RESUME_BLEND_FRAMES, STEER_BIAS_MAX,
@@ -421,7 +422,7 @@ class TestSteeringHandover(unittest.TestCase):
     for _ in range(50):
       intervening(0.0, hod=1)
     assert cs.hands_on_wheel
-    for _ in range(OVERRIDE_TRIP_FRAMES - 1):
+    for _ in range(OVERRIDE_HANDS_ON_TRIP_FRAMES - 1):
       assert not intervening(OVERRIDE_HANDS_ON_TORQUE + 0.1, hod=1)
     assert intervening(OVERRIDE_HANDS_ON_TORQUE + 0.1, hod=1)
 
