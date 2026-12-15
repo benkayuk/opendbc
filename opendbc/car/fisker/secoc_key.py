@@ -16,31 +16,22 @@ REQUEST = b"\x22\xef\xf5"
 RESPONSE = b"\x62\xef\xf5"
 RECOVERY_TIMEOUT = 3.0
 
-# Diagnostic (request, response) address pairs for every node that could hold the
-# vehicle SecOC key, used only by probe_secoc_nodes. The MRR is the one the stock
-# recovery path reads; the rest are probed to learn whether any can serve as a
-# fallback when the MRR is dead. All sit on the ADAS splice (DIAG_BUS).
-SECOC_NODES = (
-  ("MRR",     0x781, 0x789),  # front mid-range radar (stock recovery source)
+# Onboarding fallbacks when the MRR does not answer: the four corner radars, which
+# hold the same vehicle key. ADAS (0x7A6) and FCM (0x780) refuse EFF5 on 3.1.1, so
+# they are never asked. All sit on the ADAS splice (DIAG_BUS).
+FALLBACK_NODES = (
   ("CMRR_FR", 0x782, 0x78A),  # corner radar front-right
   ("CMRR_FL", 0x794, 0x79C),  # corner radar front-left
   ("CMRR_RL", 0x796, 0x79E),  # corner radar rear-left
   ("CMRR_RR", 0x7A7, 0x7AF),  # corner radar rear-right
-  ("ADAS",    0x7A6, 0x7AE),  # ADAS ECU ("Hydra")
-  ("FCM",     0x780, 0x788),  # front camera module
 )
-PROBE_TIMEOUT = 2.0
-
-# Onboarding fallbacks when the MRR does not answer: the corner radars, which hold
-# the same vehicle key. ADAS and FCM are left out because they refuse EFF5.
-FALLBACK_NODES = tuple(n for n in SECOC_NODES if n[0].startswith("CMRR"))
 FALLBACK_TIMEOUT = 1.5
 
 
 def _read_eff5(can_recv: CanRecvCallable, can_send: CanSendCallable,
                req_addr: int, resp_addr: int, timeout: float) -> tuple[str, bytes | None]:
   """Read DID EFF5 from one node. Returns a status and, only for a positive 16-byte
-  reply, the value bytes (callers that log must not emit those bytes).
+  reply, the value bytes (never log them).
 
   status is one of: "key" (16-byte value in data), "short" (positive reply of the
   wrong length), "negative" (7F refusal; data holds the one NRC byte), "silent"
@@ -104,33 +95,3 @@ def recover_secoc_key(can_recv: CanRecvCallable, can_send: CanSendCallable) -> b
       return value
   carlog.warning("Fisker SecOC recovery failed; controls remain unavailable")
   return None
-
-
-def probe_secoc_nodes(can_recv: CanRecvCallable, can_send: CanSendCallable,
-                      reference_key: bytes | None = None) -> list[dict]:
-  """Read-only diagnostic: ask every SECOC_NODES entry for DID EFF5 and report how
-  each answered, WITHOUT changing any stored key. For a node that returns a 16-byte
-  value, the raw key is never returned or logged — only whether it is 16 bytes and
-  whether it matches reference_key (the already-trusted key on a healthy car). This
-  keeps the diagnostic log safe to share.
-
-  Returns one dict per node: {name, req, resp, status, matches_reference}.
-  """
-  results = []
-  for name, req_addr, resp_addr in SECOC_NODES:
-    status, value = _read_eff5(can_recv, can_send, req_addr, resp_addr, PROBE_TIMEOUT)
-    # None = unknown (no reply with a key, or no trusted key to compare against).
-    matches = None
-    if status == "key" and reference_key is not None and len(reference_key) == 16:
-      matches = value == reference_key
-    results.append({
-      "name": name,
-      "req": req_addr,
-      "resp": resp_addr,
-      "status": status,
-      "matches_reference": matches,
-    })
-    # Log only the shareable summary — never the key bytes.
-    detail = "" if matches is None else f", matches_reference={matches}"
-    carlog.warning(f"Fisker SecOC probe: {name} (req={hex(req_addr)}) -> {status}{detail}")
-  return results

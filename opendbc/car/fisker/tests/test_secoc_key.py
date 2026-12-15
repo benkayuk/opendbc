@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 from opendbc.car.can_definitions import CanData
 from opendbc.car.carlog import carlog
-from opendbc.car.fisker.secoc_key import SECOC_NODES, probe_secoc_nodes, recover_secoc_key
+from opendbc.car.fisker.secoc_key import recover_secoc_key
 
 # Synthetic bytes only; never a vehicle key.
 KEY = bytes(range(16))
@@ -93,6 +93,8 @@ def recover_secoc_key_with_deadline(frames):
 
 
 OTHER = bytes(range(16, 32))  # a second synthetic key, never a vehicle key
+# MRR, corner radars FR/FL/RL/RR, ADAS, FCM diagnostic (request -> response) pairs
+REQ_TO_RESP = {0x781: 0x789, 0x782: 0x78A, 0x794: 0x79C, 0x796: 0x79E, 0x7A7: 0x7AF, 0x7A6: 0x7AE, 0x780: 0x788}
 
 
 class Bus:
@@ -100,7 +102,7 @@ class Bus:
   mode 'key' answers with key, 'refuse' with 7F 22 33, 'silent' never answers."""
   def __init__(self, plan):
     self.plan = plan
-    self.req_to_resp = {req: resp for _, req, resp in SECOC_NODES}
+    self.req_to_resp = REQ_TO_RESP
     self.queue = []
     self.payloads = {}
 
@@ -145,39 +147,6 @@ class TestSecocFallback(unittest.TestCase):
 
   def test_adas_and_fcm_never_used(self):
     self.assertIsNone(self.recover({0x7AE: ('key', KEY), 0x788: ('key', KEY)}))
-
-
-class TestSecocProbe(unittest.TestCase):
-  def probe(self, plan, reference):
-    bus = Bus(plan)
-    with patch('opendbc.car.fisker.secoc_key.PROBE_TIMEOUT', 0.05):
-      return {r['name']: r for r in probe_secoc_nodes(bus.recv, bus.send, reference)}
-
-  def test_classifies_every_node(self):
-    plan = {0x789: ('key', KEY), 0x78A: ('key', KEY), 0x79C: ('key', OTHER),
-            0x7AE: ('refuse', None), 0x788: ('refuse', None)}  # CMRR_RL/RR silent
-    res = self.probe(plan, KEY)
-    self.assertEqual(list(res), [n for n, _, _ in SECOC_NODES])  # every node, in order
-    self.assertEqual((res['MRR']['status'], res['MRR']['matches_reference']), ('key', True))
-    self.assertEqual((res['CMRR_FR']['status'], res['CMRR_FR']['matches_reference']), ('key', True))
-    self.assertEqual((res['CMRR_FL']['status'], res['CMRR_FL']['matches_reference']), ('key', False))
-    for name in ('CMRR_RL', 'CMRR_RR'):
-      self.assertEqual((res[name]['status'], res[name]['matches_reference']), ('silent', None))
-    for name in ('ADAS', 'FCM'):
-      self.assertEqual((res[name]['status'], res[name]['matches_reference']), ('negative', None))
-
-  def test_no_reference_reports_unknown_not_mismatch(self):
-    # Dead-MRR car has no trusted key: a returned key is "unknown", never "wrong".
-    res = self.probe({0x78A: ('key', KEY)}, None)
-    self.assertEqual((res['CMRR_FR']['status'], res['CMRR_FR']['matches_reference']), ('key', None))
-
-  def test_never_returns_or_logs_key_bytes(self):
-    with self.assertLogs(carlog, level='DEBUG') as logs:
-      res = self.probe({0x789: ('key', KEY), 0x78A: ('key', OTHER)}, KEY)
-    text = '\n'.join(logs.output) + repr(res)
-    for key in (KEY, OTHER):
-      self.assertNotIn(key.hex(), text)
-      self.assertNotIn(repr(key), text)
 
 
 if __name__ == '__main__':
