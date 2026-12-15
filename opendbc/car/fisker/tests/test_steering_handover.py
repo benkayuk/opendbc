@@ -533,6 +533,18 @@ class TestSteeringHandover(unittest.TestCase):
     if start == 8.0:
       assert np.all(np.diff(angles) <= 1e-6)                                      # never back the way they pushed
 
+  def test_hands_on_takeover_lets_go_at_once(self):
+    # With the sensor reading hands on, the request drops on the takeover tick: no hold to push through.
+    controller, cs, cc, cc_sp = _steering_session(0.0, 0.0)
+    cs.hands_on_wheel = True
+    controller.update(cc.as_reader(), cc_sp, cs, 0)
+    cs.out.steeringAngleDeg = 2.0
+    cs.out.steeringTorque = 1.2
+    cs.driver_intervening = True
+    _, frames = controller.update(cc.as_reader(), cc_sp, cs, 0)
+    messages = {addr: data for addr, data, bus in frames if bus == CANBUS.pt}
+    assert (messages[0x1C0][3] >> 6) & 3 == 0
+
   def test_release_ramp_cut_by_hard_push(self):
     # A push past RELEASE_RAMP_MAX_TORQUE drops the request at once rather than storing more force in the EPS.
     controller, cs, cc, cc_sp = _steering_session(0.0, 0.0)

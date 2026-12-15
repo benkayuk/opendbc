@@ -310,8 +310,9 @@ HOD_AFTER_TAKEOVER = 2.0              # s
 # With the sensor reading hands on, the takeover trips at this torque, or at the OceanScape takeover slider
 # (FiskerOverrideTorque) if that is set lower. Route 28: over ~200 s of engaged hands-on driving, 1.5 Nm
 # added 3 takeovers to the 21 at 2.0 Nm; 1.2 Nm added 10 and 1.0 Nm 19, low enough that a resting grip
-# would keep handing the wheel over.
-OVERRIDE_HANDS_ON_TORQUE = 1.5        # Nm
+# would keep handing the wheel over. Ben drove at 1.0 Nm (slider) on 2026-12-15 and found it fine, still with
+# some initial fight, so it is now the default.
+OVERRIDE_HANDS_ON_TORQUE = 1.0        # Nm
 
 # Steering give: with hands on the wheel, torque past STEER_GIVE_DEADBAND moves the commanded angle
 # the way the driver pushes, STEER_GIVE_RATE deg/s per Nm over the deadband, so the wheel yields
@@ -328,6 +329,8 @@ STEER_GIVE_DECAY = 1.5      # s
 # vanishing in one frame (the snap that throws the wheel the way the driver was pushing).
 # Cut short once the driver pushes past RELEASE_RAMP_MAX_TORQUE: holding on longer only stores more force for
 # the EPS to dump (route 81: 4-6 Nm through the ramp, then an EPS abort and a 3000 deg/s^2 jolt).
+# Not with the sensor reading hands on: the wheel already gives from STEER_GIVE_DEADBAND and the takeover trips
+# at OVERRIDE_HANDS_ON_TORQUE, so little force is stored, and the hold only felt like a fight (Ben, 2026-12-15).
 RELEASE_RAMP_FRAMES = 15    # ~0.15 s
 RELEASE_RAMP_MAX_TORQUE = 3.0  # Nm
 

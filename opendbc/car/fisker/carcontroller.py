@@ -544,12 +544,13 @@ class CarController(CarControllerBase):
 
     # Release ramp: a torque takeover keeps the angle request on for RELEASE_RAMP_FRAMES while the
     # command walks onto the measured wheel, so the EPS's holding force fades rather than vanishing
-    # in one frame and throwing the wheel the way the driver was pushing. Not for the EPS's own
-    # ~6.5 Nm release (it has already let go), the angle-divergence yield, or a stop.
+    # in one frame and throwing the wheel the way the driver was pushing. Not with hands on the wheel
+    # (the give has already eased the force; see RELEASE_RAMP_FRAMES), the EPS's own ~6.5 Nm release
+    # (it has already let go), the angle-divergence yield, or a stop.
     torque_takeover = CS.driver_intervening and not CS.eps_driver_intervening
     steer_torque = CS.out.steeringTorque
     if torque_takeover and self.was_lat_active_prev:
-      self._release_ramp = RELEASE_RAMP_FRAMES
+      self._release_ramp = 0 if CS.hands_on_wheel else RELEASE_RAMP_FRAMES
       self._push_sign = float(np.sign(steer_torque))
     if (not (torque_takeover and CC.latActive and secoc_ok) or standstill_pause or self._angle_override_latch
         or abs(steer_torque) >= RELEASE_RAMP_MAX_TORQUE):
