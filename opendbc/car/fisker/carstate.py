@@ -322,6 +322,7 @@ class CarState(CarStateBase):
     # error so test_car_interfaces still passes.
     self._mads_arm_from_east = False
     self._east_toggle = False         # the current East press started with cruise engaged: MADS toggle
+    self._roll_press_prev = False
     self._east_slow = False           # the current East press started below EAST_SLOW_MAX_SPEED with ACC not engaged
     self.mads_enabled = False         # set by carcontroller from CC_SP.mads.enabled (one update behind)
     self._params = None               # lazily constructed on first write
@@ -723,6 +724,14 @@ class CarState(CarStateBase):
           self._east_slow = False
       self._prev_button_state[sig] = cur
     ret.buttonEvents = button_events
+
+    # Right roller press: the panda resumes ACC at the last set speed (fisker_roll_resume), as ACC only. Like
+    # North, it disarms MADS when steering is off, so a lingering East arm doesn't bring steering in with it.
+    roll_press = int(mfs["MFS_RiRollPress"]) != 0
+    if roll_press and not self._roll_press_prev and not ret.cruiseState.enabled and not self.mads_enabled:
+      if self._mads_arm_from_east:
+        self._set_mads_arm(False)
+    self._roll_press_prev = roll_press
 
     # Reset MADS arming when ACC transitions to Off (state 0). Guarantees each cruise
     # session begins in the safer "ACC-only until the user explicitly presses East"

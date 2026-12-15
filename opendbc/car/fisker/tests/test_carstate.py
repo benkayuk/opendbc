@@ -213,6 +213,24 @@ class TestCarstate(unittest.TestCase):
     assert events == [(btype, True), (btype, False)]
     assert CS._mads_arm_from_east
 
+  @parameterized("mads_enabled,armed", [
+    (False, False),   # steering off: a roller resume is ACC only, so a leftover East arm is dropped
+    (True, True),     # steering on: left as it is
+  ])
+  def test_roller_press_resume_is_acc_only(self, mads_enabled, armed):
+    CS, parsers, packer = make_carstate()
+    CS._set_mads_arm(True)
+    CS.mads_enabled = mads_enabled
+    standby = packer.make_can_msg("ADAS_0x313", CANBUS.cam, {"ADAS_Sts_ACC_ICC": 2})
+    speed = packer.make_can_msg("ESP_0x318", CANBUS.pt, {"ESP_VehSpd": 50.0})
+    for v in (0, 1, 1, 0):
+      msg = packer.make_can_msg("MFS_0x514", CANBUS.pt, {"MFS_RiRollPress": v})
+      for cp in parsers.values():
+        cp.update([(0, [msg, standby, speed])])
+      ret, _ = CS.update(parsers)
+      assert not ret.buttonEvents
+    assert CS._mads_arm_from_east == armed
+
   @parameterized("mads_enabled,speed_kph,expected,armed", [
     (True, 0.0, "lkas", False),        # stopped, ACC dropped by the brake, steering on: East turns steering off
     (False, 0.0, "lkas", True),        # stopped, steering off: East turns it on (the car won't engage ACC here)

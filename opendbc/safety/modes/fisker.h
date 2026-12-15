@@ -522,8 +522,118 @@ static bool fisker_hold_south(CANPacket_t *to_send) {
   return modified;
 }
 
+// ---- Right roller press = resume ACC at the last set speed (0x514, bus 0 -> ADAS) ---------
+// The car does nothing with MFS_RiRollPress, and engaging ACC never brings back the speed it
+// was set to (route 0000008a: engaged at ~29 mph, set 21 mph). A press with ACC not engaged,
+// at FISKER_RESUME_MIN_SPEED or more and off the brake, is sent on as a North press (ACC only,
+// so steering stays as it is), and once ACC is engaged as roller clicks (one roller step is
+// one unit of the set speed, ~0.1 s to take; route 0000008a) until the set speed is back to
+// the last one ACC had while engaged this drive. Braking, ACC dropping or any other right-side
+// button ends it at once, and it gives up if ACC doesn't engage within FISKER_RESUME_ENGAGE_FRAMES.
+#define FISKER_RESUME_MIN_SPEED       (12.0f * KPH_TO_MS)   // the ADAS refuses ACC below ~10 km/h
+#define FISKER_RESUME_NORTH_FRAMES    2U                    // 0x514 is 20 Hz
+#define FISKER_RESUME_ENGAGE_FRAMES   20U                   // 1 s for ACC to engage
+#define FISKER_RESUME_SETTLE_FRAMES   4U                    // after engaging and after the clicks, for the set speed to catch up
+#define FISKER_RESUME_MAX_ROUNDS      2U                    // clicks, then one correction for a missed one
+#define FISKER_RESUME_MAX_CLICKS      80U
+#define FISKER_RESUME_IDLE    0U
+#define FISKER_RESUME_ENGAGE  1U
+#define FISKER_RESUME_CLICK   2U
+#define FISKER_RESUME_SETTLE  3U
+static uint8_t fisker_set_speed = 255U;    // ADAS_AccTrgSpdDisp (0x31C), 255 = none
+static uint8_t fisker_last_set = 0U;       // the last set speed while engaged, 0 = none yet
+static bool fisker_roll_press_prev = false;
+static uint8_t fisker_resume = FISKER_RESUME_IDLE;
+static uint8_t fisker_resume_frames = 0U;
+static uint8_t fisker_resume_clicks = 0U;  // clicks left in this round
+static uint8_t fisker_resume_rounds = 0U;
+static bool fisker_resume_up = true;
+
+static void fisker_track_set_speed(const CANPacket_t *to_send) {
+  fisker_set_speed = to_send->data[2];     // ADAS_AccTrgSpdDisp 23|8
+  if (cruise_engaged_prev && (fisker_resume == FISKER_RESUME_IDLE) &&
+      (fisker_set_speed > 0U) && (fisker_set_speed < 255U)) {
+    fisker_last_set = fisker_set_speed;
+  }
+}
+
+static void fisker_resume_start_round(void) {
+  if ((fisker_set_speed == 0U) || (fisker_set_speed == 255U) || (fisker_set_speed == fisker_last_set) ||
+      (fisker_resume_rounds >= FISKER_RESUME_MAX_ROUNDS)) {
+    fisker_resume = FISKER_RESUME_IDLE;
+  } else {
+    fisker_resume_up = fisker_set_speed < fisker_last_set;
+    uint8_t n = fisker_resume_up ? (fisker_last_set - fisker_set_speed) : (fisker_set_speed - fisker_last_set);
+    fisker_resume_clicks = SAFETY_MIN(n, FISKER_RESUME_MAX_CLICKS);
+    fisker_resume_rounds++;
+    fisker_resume = FISKER_RESUME_CLICK;
+  }
+  fisker_resume_frames = 0U;
+}
+
+static bool fisker_roll_resume(CANPacket_t *to_send) {
+  bool press = ((to_send->data[5] >> 6) & 0x03U) != 0U;                  // MFS_RiRollPress 47|2
+  bool other = (((to_send->data[3] >> 5) & 0x03U) != 0U) ||              // MFS_RiBtnNorth 30|2
+               ((to_send->data[4] & 0x3FU) != 0U) ||                     // RiBtnEast/West/South
+               ((to_send->data[5] & 0x3FU) != 0U);                       // RiRollUp/RiRollDwn
+  bool rising = press && !fisker_roll_press_prev;
+  fisker_roll_press_prev = press;
+  bool modified = false;
+
+  if (fisker_resume != FISKER_RESUME_IDLE) {
+    bool engaging = fisker_resume == FISKER_RESUME_ENGAGE;
+    if (brake_pressed || other || (!engaging && !cruise_engaged_prev)) {
+      fisker_resume = FISKER_RESUME_IDLE;
+    }
+  } else if (rising && !cruise_engaged_prev && (fisker_last_set != 0U) && !brake_pressed && !other &&
+             (vehicle_speed.min >= ROUND(FISKER_RESUME_MIN_SPEED * VEHICLE_SPEED_FACTOR))) {
+    fisker_resume = FISKER_RESUME_ENGAGE;
+    fisker_resume_frames = 0U;
+    fisker_resume_rounds = 0U;
+  } else {
+  }
+
+  if (fisker_resume == FISKER_RESUME_ENGAGE) {
+    if (fisker_resume_frames < FISKER_RESUME_NORTH_FRAMES) {
+      to_send->data[3] = (uint8_t)((to_send->data[3] & 0x9FU) | 0x20U);  // MFS_RiBtnNorth = 1 (Pressed)
+      modified = true;
+    } else if (cruise_engaged_prev) {
+      fisker_resume = FISKER_RESUME_SETTLE;   // let the set speed it engaged at come through first
+      fisker_resume_frames = 0U;
+    } else if (fisker_resume_frames >= FISKER_RESUME_ENGAGE_FRAMES) {
+      fisker_resume = FISKER_RESUME_IDLE;
+    } else {
+    }
+    if (fisker_resume == FISKER_RESUME_ENGAGE) {
+      fisker_resume_frames++;
+    }
+  } else if (fisker_resume == FISKER_RESUME_CLICK) {
+    // a click is one frame with the roller moved one step, then one at rest
+    if ((fisker_resume_frames & 1U) == 0U) {
+      to_send->data[5] = (uint8_t)((to_send->data[5] & 0xC0U) | (fisker_resume_up ? 0x01U : 0x08U));
+      modified = true;
+      fisker_resume_clicks--;
+    } else if (fisker_resume_clicks == 0U) {
+      fisker_resume = FISKER_RESUME_SETTLE;
+      fisker_resume_frames = 0U;
+    } else {
+    }
+    if (fisker_resume == FISKER_RESUME_CLICK) {
+      fisker_resume_frames++;
+    }
+  } else if (fisker_resume == FISKER_RESUME_SETTLE) {
+    fisker_resume_frames++;
+    if (fisker_resume_frames >= FISKER_RESUME_SETTLE_FRAMES) {
+      fisker_resume_start_round();
+    }
+  } else {
+  }
+  return modified;
+}
+
 static void fisker_fixup_mfs(CANPacket_t *to_send) {
-  bool modified = fisker_east_to_cancel(to_send);
+  bool modified = fisker_roll_resume(to_send);
+  modified = fisker_east_to_cancel(to_send) || modified;
   modified = fisker_hold_south(to_send) || modified;
   if (modified) {
     to_send->data[0] = fisker_crc8_j1850(FISKER_0x514_DATA_ID, &to_send->data[1], 7);
@@ -815,6 +925,9 @@ static bool fisker_fwd_modify(CANPacket_t *to_send) {
   if ((to_send->addr == 0x514U) && (to_send->bus == 0U)) {
     fisker_fixup_mfs(to_send);
   }
+  if ((to_send->addr == 0x31CU) && (to_send->bus == 2U)) {
+    fisker_track_set_speed(to_send);
+  }
   if ((to_send->addr == 0x1D0U) && (to_send->bus == 2U) && fisker_cand_armed()) {
     // worst case is a one-frame gap, never a bad MAC or counter
     const FiskerCandidate *c = fisker_cand_find(fisker_cand, to_send);
@@ -917,6 +1030,14 @@ static safety_config fisker_init(uint16_t param) {
   fisker_south_held = 0U;
   fisker_south_long = false;
   fisker_south_replay = 0U;
+  fisker_set_speed = 255U;
+  fisker_last_set = 0U;
+  fisker_roll_press_prev = false;
+  fisker_resume = FISKER_RESUME_IDLE;
+  fisker_resume_frames = 0U;
+  fisker_resume_clicks = 0U;
+  fisker_resume_rounds = 0U;
+  fisker_resume_up = true;
   // No candidates carry over from a previous safety mode init.
   fisker_cand_last_rx = 0U;
   fisker_accel_cand_last_rx = 0U;

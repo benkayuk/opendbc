@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""
+Right roller press = resume ACC at the last set speed (MFS_0x514, bus 0 -> ADAS).
+
+The car does nothing with MFS_RiRollPress. A press with ACC not engaged, moving at 12 km/h or more and off the
+brake, reaches the ADAS as a short North press (ACC only), then, once ACC is engaged, as roller clicks until the
+set speed (ADAS_AccTrgSpdDisp, 0x31C) is back to the last one ACC had while engaged.
+"""
+
+import unittest
+from opendbc.car.structs import CarParams
+from opendbc.car.fisker.fiskercan import fisker_plain_checksum
+from opendbc.safety.tests.libsafety import libsafety_py
+
+ACC_OFF, ACC_STANDBY, ACC_ACTIVE = 0, 2, 3
+
+
+def _0x514(press=0, north=0, east=0, up=0, dn=0):
+  d = bytearray(8)
+  d[1] = 3 << 4
+  d[2] = 0x11
+  d[3] = (north & 0x03) << 5
+  d[4] = (east & 0x03) << 4
+  d[5] = ((press & 0x03) << 6) | ((dn & 0x07) << 3) | (up & 0x07)
+  d[6] = 0x40
+  d[0] = fisker_plain_checksum(0x514, bytes(d))
+  return bytes(d)
+
+
+def _out(d):
+  return {"north": (d[3] >> 5) & 3, "up": d[5] & 7, "dn": (d[5] >> 3) & 7}
+
+
+class TestFiskerRollResume(unittest.TestCase):
+  def setUp(self):
+    self.safety = libsafety_py.libsafety
+    self.safety.set_safety_hooks(CarParams.SafetyModel.fisker, 0)
+    self.safety.init_tests()
+    self.acc = ACC_OFF
+    self.set = 255
+    self._speed(50)
+
+  def _speed(self, kph, brake=False):
+    d = bytearray(8)
+    raw = int(kph * 10)
+    d[5], d[6] = raw >> 8, raw & 0xFF
+    d[1] = 0x40 if brake else 0
+    for _ in range(6):
+      self.safety.safety_rx_hook(libsafety_py.make_CANPacket(0x318, 0, bytes(d)))
+
+  def _acc(self, state):
+    self.acc = state
+    d = bytearray(8)
+    d[4] = state & 0x0F
+    self.safety.safety_rx_hook(libsafety_py.make_CANPacket(0x313, 2, bytes(d)))
+
+  def _set(self, v):
+    self.set = v
+    d = bytearray(8)
+    d[2] = v
+    pkt = libsafety_py.make_CANPacket(0x31C, 2, bytes(d))
+    self.assertTrue(self.safety.safety_fwd_modify_hook(pkt))
+
+  def _fwd(self, d):
+    pkt = libsafety_py.make_CANPacket(0x514, 0, d)
+    self.assertTrue(self.safety.safety_fwd_modify_hook(pkt))
+    out = bytes(pkt.data[0:8])
+    self.assertEqual(out[0], fisker_plain_checksum(0x514, out), "checksum must stay valid")
+    return out
+
+  def _drive_at(self, set_speed):
+    """ACC engaged at set_speed, then braked off (Standby): the last set speed is remembered."""
+    self._acc(ACC_ACTIVE)
+    self._set(set_speed)
+    self._acc(ACC_STANDBY)
+    self._set(set_speed)
+
+  def _run(self, frames, car=True):
+    """Feed idle 0x514 frames after a press; the fake car engages on North and steps the set speed on clicks."""
+    outs = []
+    self.engaged_from = self.set if self.acc != ACC_ACTIVE else None
+    for i in range(frames):
+      o = _out(self._fwd(_0x514(press=1 if i == 0 else 0)))
+      outs.append(o)
+      if car:
+        if o["north"] and self.acc != ACC_ACTIVE:
+          self._acc(ACC_ACTIVE)   # the set speed shown follows a frame later
+        elif self.engaged_from is not None and self.acc == ACC_ACTIVE:
+          self._set(21)
+          self.engaged_from = None
+        elif o["up"]:
+          self._set(self.set + 1)
+        elif o["dn"]:
+          self._set(self.set - 1)
+    return outs
+
+  def test_resumes_to_last_set_speed(self):
+    self._drive_at(40)
+    outs = self._run(60)
+    self.assertEqual([o["north"] for o in outs[:3]], [1, 1, 0])
+    self.assertEqual(sum(o["up"] for o in outs), 19)
+    self.assertEqual(self.set, 40)
+    self.assertEqual(sum(o["dn"] for o in outs), 0)
+
+  def test_rolls_down_when_engaged_above(self):
+    self._drive_at(15)
+    self._run(40)
+    self.assertEqual(self.set, 15)
+
+  def test_nothing_without_a_last_set_speed(self):
+    outs = self._run(30)
+    self.assertFalse(any(o["north"] or o["up"] for o in outs))
+
+  def test_nothing_while_engaged(self):
+    self._drive_at(40)
+    self._acc(ACC_ACTIVE)
+    self._set(30)
+    outs = self._run(30)
+    self.assertFalse(any(o["north"] or o["up"] for o in outs))
+
+  def test_nothing_when_slow_or_braking(self):
+    self._drive_at(40)
+    self._speed(8)
+    self.assertFalse(any(o["north"] for o in self._run(10)))
+    self._speed(50, brake=True)
+    self.assertFalse(any(o["north"] for o in self._run(10)))
+
+  def test_gives_up_if_acc_never_engages(self):
+    self._drive_at(40)
+    outs = self._run(40, car=False)
+    self.assertEqual(sum(o["north"] for o in outs), 2)
+    self.assertFalse(any(o["up"] for o in outs))
+
+  def test_brake_stops_the_clicks(self):
+    self._drive_at(40)
+    self._run(8)
+    self._speed(50, brake=True)
+    before = self.set
+    outs = self._run(30)[1:]   # (the next press is ignored too: braking)
+    self.assertFalse(any(o["up"] for o in outs))
+    self.assertLess(before, 40)
+
+  def test_other_button_stops_the_clicks(self):
+    self._drive_at(40)
+    self._run(8)
+    self._fwd(_0x514(east=1))
+    before = self.set
+    for _ in range(20):
+      self.assertEqual(_out(self._fwd(_0x514()))["up"], 0)
+    self.assertEqual(self.set, before)
+
+  def test_set_speed_not_learned_during_resume(self):
+    self._drive_at(40)
+    self._run(60)
+    self._acc(ACC_STANDBY)
+    self._speed(50)
+    self._run(60)
+    self.assertEqual(self.set, 40)
+
+
+if __name__ == "__main__":
+  unittest.main()
