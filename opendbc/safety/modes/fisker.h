@@ -1,6 +1,78 @@
-#pragma once
+#ifndef SAFETY_MODES_FISKER_H
+#define SAFETY_MODES_FISKER_H
 
 #include "opendbc/safety/declarations.h"
+
+#define FISKER_CAND_SLOTS      4U       // alive-counter variants kept per wire counter
+
+typedef struct {
+  uint8_t data[8];
+  uint8_t byte4;     // on-wire counter+reset-flag this candidate was stamped for
+  uint8_t alive;     // E2E AliveCounter this candidate was stamped for
+  uint32_t rx_ts;    // when captured
+  bool ok;           // passed its actuator check at capture (0x1D0: steer_angle_cmd_checks)
+  bool used;         // slot holds a candidate
+} FiskerCandidate;
+
+// fork: the mode's own state, one per safety copy. The hooks run on both copies (B, then A)
+// and every decision must come out the same, so nothing here may be shared between them.
+// Too big for the copies' MPU region, so it sits next to it, picked by current_copy.
+typedef struct {
+  bool longitudinal;
+  uint32_t icc_settings_tx_last;
+  uint32_t icc_0x35b_tx_last;
+  bool icc_0x35b_tx_seen;
+  uint32_t lat_tx_last;
+  FiskerCandidate cand[64][FISKER_CAND_SLOTS];
+  uint32_t cand_last_rx;
+  bool vcu_basic_cruise;
+  int adas_cc_state;
+  int vcu_cc_state;
+  bool stop_assist;
+  FiskerCandidate accel_cand[64][FISKER_CAND_SLOTS];
+  uint32_t accel_cand_last_rx;
+  int accel_last_fwd;  // raw accel of the last 0x121 to the VCU
+  int accel_last_sub;  // raw accel of the last candidate to the VCU
+  uint32_t accel_last_sub_ts;
+  bool accel_sub_seen;
+  bool gear_forward;  // VCU_GearSig D/E/S; assume forward until seen
+  bool acc_failing;
+  uint32_t acc_fail_start;
+  bool acc_fault_hideable;  // last hideable episode is still in its window
+  uint32_t acc_fault_hide_last;  // last time a hideable episode was observed
+  bool acc_fault_text_hiding;  // latched over one continuous ACC-fault text
+  bool bsd_failing;
+  uint32_t bsd_fail_start;
+  bool bsd_hideable;  // the current/last dropout is transient
+  uint32_t bsd_hide_last;  // last time a transient dropout was observed
+  bool bsd_text_hiding;  // latched over one continuous BSM/ELKA fault text
+  uint8_t icc_lka_setting_sent;  // ICC_LKASetting in our last 0x52A
+  uint8_t lka_sts;  // ADAS_LKASts, from ADAS_0x314
+  bool east_prev;
+  bool east_as_cancel;
+  uint8_t south_held;  // Pressed frames of the current press, while short
+  bool south_long;  // the current press has turned long (or invalid)
+  uint8_t south_replay;  // Pressed frames left to hand on after a short press
+  uint8_t set_speed;  // ADAS_AccTrgSpdDisp (0x31C), 255 = none
+  uint8_t resume_target;  // the set speed to roll to: the speed at the press, in the dash unit
+  bool roll_press_prev;
+  bool roll_cancel;  // the current press started with ACC engaged
+  bool north_prev;
+  bool resume_east_prev;
+  uint8_t resume_trigger;  // North/East that started it, while still held
+  uint8_t resume;
+  uint8_t resume_frames;
+  uint8_t resume_clicks;  // clicks left in this round
+  uint8_t resume_rounds;
+  bool resume_up;
+  uint8_t meta_unit_mode;
+  uint8_t meta_side;
+  uint16_t meta_country;  // ISO 3166-1 numeric; 0 = pass through
+  uint8_t dash_unit;  // ICC_DispVehSpdUnit 0=KMH 1=MPH, until seen unknown
+} FiskerState;
+
+static FiskerState fisker_states[2];
+#define FK (fisker_states[(current_copy == &safety_b) ? 1 : 0])
 
 // Fisker Ocean — angle steering control, AUTOSAR "Short SecOC" on the
 // actuator commands. Panda enforces signal-level bounds and rate limits; it does
@@ -16,13 +88,12 @@
 //   TX  0x52A  ICC settings spoof         bus 2 (to ADAS); plain E2E — see below
 //   TX  0x5D0  0x1D0 candidates           bus 1, buffered for fisker_fwd_modify, never sent
 //   TX  0x521  0x121 candidates           bus 1, stop assist only (see below), never sent
-//   RX  0x115  wheel speeds -> vehicle_moving
+//   RX  0x115  wheel speeds -> safety.vehicle_moving
 //   RX  0x318  vehicle speed + brake pedal
 //   RX  0x1C2  EPS steering angle
 //   RX  0x1C4  EPS driver torque
 //   RX  0x313  ADAS ACC state (cruise engaged) — cam-side (bus 2)
 
-static bool fisker_longitudinal = false;
 
 // ICC_0x52A (ICC feature settings, 200 ms): openpilot reads the ICC's frame on bus 0 and
 // re-sends it to the ADAS module on bus 2 with byte 4 overridden to enable ACC, keeping
@@ -31,24 +102,21 @@ static bool fisker_longitudinal = false;
 // resumes so ADAS never actually loses 0x52A — just the "ACC enabled" overrides.
 // 500 ms = 2.5 missed 200 ms cycles.
 #define FISKER_ICC_RELAY_TIMEOUT_US 500000U
-static uint32_t fisker_icc_settings_tx_last = 0U;
 
 static bool fisker_icc_relay_active(void) {
-  return safety_get_ts_elapsed(microsecond_timer_get(), fisker_icc_settings_tx_last) < FISKER_ICC_RELAY_TIMEOUT_US;
+  return safety_get_ts_elapsed(safety_ts, FK.icc_settings_tx_last) < FISKER_ICC_RELAY_TIMEOUT_US;
 }
 
 // ICC_0x35B (SVS view requests + BSD/DOW/APA/park-assist settings, ~5 Hz): openpilot re-sends
 // the ICC's frame on bus 2 with ICC_0x35B_OVERRIDES applied. Same time-based relay as 0x52A,
 // but seeded idle: this relay is optional (only runs when overrides are configured), so the
 // OEM's own 0x35B flows through until openpilot actually starts emitting its copies.
-static uint32_t fisker_icc_0x35b_tx_last = 0U;
-static bool fisker_icc_0x35b_tx_seen = false;
 
 static bool fisker_icc_0x35b_relay_active(void) {
   // Only block the OEM's 0x35B once openpilot has actually started sending its own copies
   // (seen flag), and only within the timeout since the last one. Without the seen gate a
   // zero-seeded timestamp would read as "recent" right after init and wrongly block.
-  return fisker_icc_0x35b_tx_seen && (safety_get_ts_elapsed(microsecond_timer_get(), fisker_icc_0x35b_tx_last) < FISKER_ICC_RELAY_TIMEOUT_US);
+  return FK.icc_0x35b_tx_seen && (safety_get_ts_elapsed(safety_ts, FK.icc_0x35b_tx_last) < FISKER_ICC_RELAY_TIMEOUT_US);
 }
 
 // (EPS_0x1C2 spoof panda plumbing was removed again after on-vehicle testing showed
@@ -70,10 +138,9 @@ static bool fisker_icc_0x35b_relay_active(void) {
 // after we stop — our counter is OEM's exact continuation, so OEM picks up at our_last+N
 // for a tiny N, never a backward/duplicate value (on-vehicle 2026-10-19 user request).
 #define FISKER_LAT_RELAY_TIMEOUT_US 60000U
-static uint32_t fisker_lat_tx_last = 0U;
 
 static bool fisker_lat_relay_active(void) {
-  return safety_get_ts_elapsed(microsecond_timer_get(), fisker_lat_tx_last) < FISKER_LAT_RELAY_TIMEOUT_US;
+  return safety_get_ts_elapsed(safety_ts, FK.lat_tx_last) < FISKER_LAT_RELAY_TIMEOUT_US;
 }
 
 // ---- 0x1D0 candidate substitution (race-free SecOC handover) --------------------
@@ -100,20 +167,9 @@ static bool fisker_lat_relay_active(void) {
 #define FISKER_CAND_FRESH_US   60000U   // a buffered candidate is usable this long
 #define FISKER_CAND_ARM_US     60000U   // substitution armed while candidates keep arriving
 
-#define FISKER_CAND_SLOTS      4U       // alive-counter variants kept per wire counter
 
-typedef struct {
-  uint8_t data[8];
-  uint8_t byte4;     // on-wire counter+reset-flag this candidate was stamped for
-  uint8_t alive;     // E2E AliveCounter this candidate was stamped for
-  uint32_t rx_ts;    // when captured
-  bool ok;           // passed its actuator check at capture (0x1D0: steer_angle_cmd_checks)
-  bool used;         // slot holds a candidate
-} FiskerCandidate;
 
 // keyed by wire counter = (byte4 >> 2) & 0x3F, then one slot per alive variant
-static FiskerCandidate fisker_cand[64][FISKER_CAND_SLOTS];
-static uint32_t fisker_cand_last_rx = 0U;
 
 // E2E AliveCounter, byte 1 low nibble on both 0x1D0 and 0x121
 static uint8_t fisker_get_alive(const uint8_t *data) {
@@ -121,7 +177,7 @@ static uint8_t fisker_get_alive(const uint8_t *data) {
 }
 
 static bool fisker_cand_fresh(const FiskerCandidate *c) {
-  return c->used && (safety_get_ts_elapsed(microsecond_timer_get(), c->rx_ts) < FISKER_CAND_FRESH_US);
+  return c->used && (safety_get_ts_elapsed(safety_ts, c->rx_ts) < FISKER_CAND_FRESH_US);
 }
 
 // The slot for a new candidate: the one already holding the same byte 4 + alive, else an
@@ -146,7 +202,7 @@ static FiskerCandidate *fisker_cand_slot(FiskerCandidate pool[64][FISKER_CAND_SL
   if (pick == NULL) {
     pick = &slots[0];
     for (uint32_t i = 1U; i < FISKER_CAND_SLOTS; i++) {
-      if (safety_get_ts_elapsed(microsecond_timer_get(), slots[i].rx_ts) > safety_get_ts_elapsed(microsecond_timer_get(), pick->rx_ts)) {
+      if (safety_get_ts_elapsed(safety_ts, slots[i].rx_ts) > safety_get_ts_elapsed(safety_ts, pick->rx_ts)) {
         pick = &slots[i];
       }
     }
@@ -162,7 +218,7 @@ static FiskerCandidate *fisker_cand_store(FiskerCandidate pool[64][FISKER_CAND_S
   }
   c->byte4 = msg->data[4];
   c->alive = fisker_get_alive(msg->data);
-  c->rx_ts = microsecond_timer_get();
+  c->rx_ts = safety_ts;
   c->ok = ok;
   c->used = true;
   return c;
@@ -185,7 +241,7 @@ static const FiskerCandidate *fisker_cand_find(FiskerCandidate pool[64][FISKER_C
 }
 
 static bool fisker_cand_armed(void) {
-  return safety_get_ts_elapsed(microsecond_timer_get(), fisker_cand_last_rx) < FISKER_CAND_ARM_US;
+  return safety_get_ts_elapsed(safety_ts, FK.cand_last_rx) < FISKER_CAND_ARM_US;
 }
 
 // Steering: raw CAN at 0.0625 deg/LSB, offset -780 deg. Raw 12480 == 0 deg.
@@ -204,9 +260,6 @@ static bool fisker_cand_armed(void) {
 // same enum (0=Off 1=Init 2=Standby 3=Active 4=Override 9/10=Failure; ADAS adds the
 // standstill states 5/6/11). The VCU one only engages with FISKER_PARAM_SP_VCU_BASIC_CRUISE
 // (the FiskerBasicCruise toggle); without it 0x358 isn't even an rx check.
-static bool fisker_vcu_basic_cruise = false;
-static int fisker_adas_cc_state = 0;
-static int fisker_vcu_cc_state = 0;
 
 static bool fisker_cc_engaged(int cc_state, bool adas) {
   bool engaged = (cc_state == 3) || (cc_state == 4);
@@ -217,9 +270,9 @@ static bool fisker_cc_engaged(int cc_state, bool adas) {
 }
 
 static void fisker_update_cruise(void) {
-  bool engaged = fisker_cc_engaged(fisker_adas_cc_state, true);
-  if (fisker_vcu_basic_cruise) {
-    engaged = engaged || fisker_cc_engaged(fisker_vcu_cc_state, false);
+  bool engaged = fisker_cc_engaged(FK.adas_cc_state, true);
+  if (FK.vcu_basic_cruise) {
+    engaged = engaged || fisker_cc_engaged(FK.vcu_cc_state, false);
   }
   pcm_cruise_check(engaged);
 }
@@ -243,13 +296,6 @@ static void fisker_update_cruise(void) {
 #define FISKER_STOP_ACCEL_STEP       205      //  0.1 m/s^2 per 10 ms frame
 #define FISKER_STOP_RESUME_US        250000U
 #define FISKER_ACC_STATE_ACTIVE      3
-static bool fisker_stop_assist = false;
-static FiskerCandidate fisker_accel_cand[64][FISKER_CAND_SLOTS];
-static uint32_t fisker_accel_cand_last_rx = 0U;
-static int fisker_accel_last_fwd = FISKER_ACCEL_MAX;   // raw accel of the last 0x121 to the VCU
-static int fisker_accel_last_sub = FISKER_ACCEL_MAX;   // raw accel of the last candidate to the VCU
-static uint32_t fisker_accel_last_sub_ts = 0U;
-static bool fisker_accel_sub_seen = false;
 
 static int fisker_get_accel(const uint8_t *data) {
   return (data[2] << 8) | data[3];          // ADAS_LgtCtrl_AccelReq 23|16
@@ -260,30 +306,30 @@ static bool fisker_accel_valid(const uint8_t *data) {
 }
 
 static void fisker_stop_assist_modify(CANPacket_t *to_send) {
-  uint32_t now = microsecond_timer_get();
+  uint32_t now = safety_ts;
   int oem_accel = fisker_get_accel(to_send->data);
   int emitted = oem_accel;
-  bool armed = safety_get_ts_elapsed(now, fisker_accel_cand_last_rx) < FISKER_CAND_ARM_US;
-  if (armed && controls_allowed && (fisker_adas_cc_state == FISKER_ACC_STATE_ACTIVE) && fisker_accel_valid(to_send->data)) {
-    const FiskerCandidate *c = fisker_cand_find(fisker_accel_cand, to_send);
+  bool armed = safety_get_ts_elapsed(now, FK.accel_cand_last_rx) < FISKER_CAND_ARM_US;
+  if (armed && safety.controls_allowed && (FK.adas_cc_state == FISKER_ACC_STATE_ACTIVE) && fisker_accel_valid(to_send->data)) {
+    const FiskerCandidate *c = fisker_cand_find(FK.accel_cand, to_send);
     if ((c != NULL) && c->ok) {
       int accel = fisker_get_accel(c->data);
-      int ref = fisker_accel_last_fwd;
-      if (fisker_accel_sub_seen && (safety_get_ts_elapsed(now, fisker_accel_last_sub_ts) < FISKER_STOP_RESUME_US)) {
-        ref = SAFETY_MIN(ref, fisker_accel_last_sub);
+      int ref = FK.accel_last_fwd;
+      if (FK.accel_sub_seen && (safety_get_ts_elapsed(now, FK.accel_last_sub_ts) < FISKER_STOP_RESUME_US)) {
+        ref = safety_min_int(ref, FK.accel_last_sub);
       }
       if ((accel < oem_accel) && (accel >= (ref - FISKER_STOP_ACCEL_STEP))) {
         for (int i = 0; i < 8; i++) {
           to_send->data[i] = c->data[i];
         }
         emitted = accel;
-        fisker_accel_last_sub = accel;
-        fisker_accel_last_sub_ts = now;
-        fisker_accel_sub_seen = true;
+        FK.accel_last_sub = accel;
+        FK.accel_last_sub_ts = now;
+        FK.accel_sub_seen = true;
       }
     }
   }
-  fisker_accel_last_fwd = emitted;
+  FK.accel_last_fwd = emitted;
 }
 
 // ---- ADAS dash warning filter (0x317, bus 2 -> cluster) ----------------------------
@@ -303,36 +349,30 @@ static void fisker_stop_assist_modify(CANPacket_t *to_send) {
 #define FISKER_ACC_FAULT_TEXT         7U         // ADAS_IDS_WarnTxtReq ACC_fault
 #define FISKER_ADAS_FAULT_CHIME       3U         // ADAS_ChimeReq Fault_chime
 #define FISKER_0x317_DATA_ID          205U       // E2E DataID of ADAS_0x317
-static bool fisker_gear_forward = true;          // VCU_GearSig D/E/S; assume forward until seen
-static bool fisker_acc_failing = false;
-static uint32_t fisker_acc_fail_start = 0U;
-static bool fisker_acc_fault_hideable = false;   // last hideable episode is still in its window
-static uint32_t fisker_acc_fault_hide_last = 0U; // last time a hideable episode was observed
-static bool fisker_acc_fault_text_hiding = false;  // latched over one continuous ACC-fault text
 
 static void fisker_update_acc_fault_filter(void) {
-  uint32_t now = microsecond_timer_get();
-  bool failing = (fisker_adas_cc_state == 9) || (fisker_adas_cc_state == 10);
+  uint32_t now = safety_ts;
+  bool failing = (FK.adas_cc_state == 9) || (FK.adas_cc_state == 10);
   // Like carstate's debounce, the failure clock restarts outside a forward gear so the tail
   // after shifting back to D isn't counted as a persistent failure.
-  if ((failing && !fisker_acc_failing) || !fisker_gear_forward) {
-    fisker_acc_fail_start = now;
+  if ((failing && !FK.acc_failing) || !FK.gear_forward) {
+    FK.acc_fail_start = now;
   }
-  fisker_acc_failing = failing;
-  bool transient = failing && (safety_get_ts_elapsed(now, fisker_acc_fail_start) < FISKER_ACC_FAIL_TRANSIENT_US);
-  if (!fisker_gear_forward || transient) {
-    fisker_acc_fault_hideable = true;
-    fisker_acc_fault_hide_last = now;
+  FK.acc_failing = failing;
+  bool transient = failing && (safety_get_ts_elapsed(now, FK.acc_fail_start) < FISKER_ACC_FAIL_TRANSIENT_US);
+  if (!FK.gear_forward || transient) {
+    FK.acc_fault_hideable = true;
+    FK.acc_fault_hide_last = now;
   } else if (failing) {
     // a real ACC failure: let everything through, including a text we were already hiding
-    fisker_acc_fault_hideable = false;
-    fisker_acc_fault_text_hiding = false;
+    FK.acc_fault_hideable = false;
+    FK.acc_fault_text_hiding = false;
   } else {
   }
 }
 
 static bool fisker_acc_fault_hide_active(uint32_t window_us) {
-  return fisker_acc_fault_hideable && (safety_get_ts_elapsed(microsecond_timer_get(), fisker_acc_fault_hide_last) < window_us);
+  return FK.acc_fault_hideable && (safety_get_ts_elapsed(safety_ts, FK.acc_fault_hide_last) < window_us);
 }
 
 static uint8_t fisker_crc8_j1850(uint8_t data_id, const uint8_t *data, int len) {
@@ -362,35 +402,30 @@ static uint8_t fisker_crc8_j1850(uint8_t data_id, const uint8_t *data, int len) 
 #define FISKER_BSD_TELLTALE_HIDE_US    1000000U  // the telltale clears with the dropout
 #define FISKER_BSD_TEXT_HIDE_US        5000000U  // the text can start after the dropout ends
 #define FISKER_BSD_FAULT_TEXT          13U       // ADAS_IDS_WarnTxtReq BSM_ELKA_System_fault
-static bool fisker_bsd_failing = false;
-static uint32_t fisker_bsd_fail_start = 0U;
-static bool fisker_bsd_hideable = false;          // the current/last dropout is transient
-static uint32_t fisker_bsd_hide_last = 0U;        // last time a transient dropout was observed
-static bool fisker_bsd_text_hiding = false;       // latched over one continuous BSM/ELKA fault text
 
 static void fisker_update_bsd_filter(const CANPacket_t *msg) {
-  uint32_t now = microsecond_timer_get();
+  uint32_t now = safety_ts;
   uint8_t lca = (msg->data[3] >> 3) & 0x0FU;  // ADAS_LCA_Sts 30|4
   uint8_t dow = (msg->data[5] >> 3) & 0x07U;  // ADAS_DOW_Sts 45|3
   uint8_t bsd = msg->data[6] & 0x07U;         // ADAS_BSDSts 50|3
   bool failing = (bsd == 4U) || (dow == 4U) || (lca == 7U);
-  if (failing && !fisker_bsd_failing) {
-    fisker_bsd_fail_start = now;
+  if (failing && !FK.bsd_failing) {
+    FK.bsd_fail_start = now;
   }
-  fisker_bsd_failing = failing;
-  if (failing && (safety_get_ts_elapsed(now, fisker_bsd_fail_start) < FISKER_BSD_FAIL_TRANSIENT_US)) {
-    fisker_bsd_hideable = true;
-    fisker_bsd_hide_last = now;
+  FK.bsd_failing = failing;
+  if (failing && (safety_get_ts_elapsed(now, FK.bsd_fail_start) < FISKER_BSD_FAIL_TRANSIENT_US)) {
+    FK.bsd_hideable = true;
+    FK.bsd_hide_last = now;
   } else if (failing) {
     // a real dropout: let its warnings through, including a text we were already hiding
-    fisker_bsd_hideable = false;
-    fisker_bsd_text_hiding = false;
+    FK.bsd_hideable = false;
+    FK.bsd_text_hiding = false;
   } else {
   }
 }
 
 static bool fisker_bsd_hide_active(uint32_t window_us) {
-  return fisker_bsd_hideable && (safety_get_ts_elapsed(microsecond_timer_get(), fisker_bsd_hide_last) < window_us);
+  return FK.bsd_hideable && (safety_get_ts_elapsed(safety_ts, FK.bsd_hide_last) < window_us);
 }
 
 static void fisker_filter_dash_warnings(CANPacket_t *to_send) {
@@ -400,18 +435,18 @@ static void fisker_filter_dash_warnings(CANPacket_t *to_send) {
   bool modified = false;
 
   if (text != FISKER_ACC_FAULT_TEXT) {
-    fisker_acc_fault_text_hiding = false;
+    FK.acc_fault_text_hiding = false;
   } else if (fisker_acc_fault_hide_active(FISKER_ACC_TEXT_HIDE_US)) {
-    fisker_acc_fault_text_hiding = true;
+    FK.acc_fault_text_hiding = true;
   } else {
   }
   if (text != FISKER_BSD_FAULT_TEXT) {
-    fisker_bsd_text_hiding = false;
+    FK.bsd_text_hiding = false;
   } else if (fisker_bsd_hide_active(FISKER_BSD_TEXT_HIDE_US)) {
-    fisker_bsd_text_hiding = true;
+    FK.bsd_text_hiding = true;
   } else {
   }
-  if (fisker_acc_fault_text_hiding || fisker_bsd_text_hiding) {
+  if (FK.acc_fault_text_hiding || FK.bsd_text_hiding) {
     to_send->data[3] &= 0xC0U;
     modified = true;
   }
@@ -441,13 +476,11 @@ static void fisker_filter_dash_warnings(CANPacket_t *to_send) {
 #define FISKER_ELKA_TELLTALE_DEGRADED    2U       // ADAS_ELKA_TelltaleReq ELKA_LKA_Fault_Degraded
 #define FISKER_0x31A_DATA_ID             55U      // E2E DataID of ADAS_0x31A
 #define FISKER_LKA_SETTING_UNKNOWN       0xFFU
-static uint8_t fisker_icc_lka_setting_sent = FISKER_LKA_SETTING_UNKNOWN;  // ICC_LKASetting in our last 0x52A
-static uint8_t fisker_lka_sts = 0U;               // ADAS_LKASts, from ADAS_0x314
 
 static void fisker_filter_lka_telltale(CANPacket_t *to_send) {
   uint8_t telltale = (to_send->data[7] >> 6) & 0x03U;  // ADAS_ELKA_TelltaleReq 63|2
   if ((telltale == FISKER_ELKA_TELLTALE_DEGRADED) && fisker_icc_relay_active() &&
-      (fisker_icc_lka_setting_sent == FISKER_LKA_SETTING_WARNING_ONLY) && (fisker_lka_sts != FISKER_LKA_STS_ERROR)) {
+      (FK.icc_lka_setting_sent == FISKER_LKA_SETTING_WARNING_ONLY) && (FK.lka_sts != FISKER_LKA_STS_ERROR)) {
     to_send->data[7] &= 0x3FU;
     to_send->data[0] = fisker_crc8_j1850(FISKER_0x31A_DATA_ID, &to_send->data[1], 7);
   }
@@ -462,23 +495,21 @@ static void fisker_filter_lka_telltale(CANPacket_t *to_send) {
 // With ACC engaged but MADS off, East passes untouched (the car ignores it) and sunnypilot
 // adds steering. Decided once per press, at its start.
 #define FISKER_0x514_DATA_ID  0xC5U
-static bool fisker_east_prev = false;
-static bool fisker_east_as_cancel = false;
 
 static bool fisker_east_to_cancel(CANPacket_t *to_send) {
   bool east = ((to_send->data[4] >> 4) & 0x03U) != 0U;   // MFS_RiBtnEast 37|2
-  if (east && !fisker_east_prev) {
-    fisker_east_as_cancel = cruise_engaged_prev && heartbeat_engaged_mads;
+  if (east && !FK.east_prev) {
+    FK.east_as_cancel = safety.cruise_engaged_prev && safety.heartbeat_engaged_mads;
   } else if (!east) {
-    fisker_east_as_cancel = false;
+    FK.east_as_cancel = false;
   } else {
   }
-  fisker_east_prev = east;
-  if (fisker_east_as_cancel) {
+  FK.east_prev = east;
+  if (FK.east_as_cancel) {
     to_send->data[4] &= 0xCFU;                                            // East released
     to_send->data[3] = (uint8_t)((to_send->data[3] & 0x9FU) | 0x20U);     // MFS_RiBtnNorth 30|2 = 1 (Pressed)
   }
-  return fisker_east_as_cancel;
+  return FK.east_as_cancel;
 }
 
 // ---- South: the long press is sunnypilot's steering toggle, not the car's (0x514) ----------
@@ -489,32 +520,29 @@ static bool fisker_east_to_cancel(CANPacket_t *to_send) {
 // Pressed frames, replayed right after release. A long press never reaches the ADAS. The
 // gap still changes on a short press, just after release instead of during it.
 #define FISKER_SOUTH_MAX_FRAMES  10U   // replay cap (0x514 is 20 Hz; a tap is 1-3 frames)
-static uint8_t fisker_south_held = 0U;     // Pressed frames of the current press, while short
-static bool fisker_south_long = false;     // the current press has turned long (or invalid)
-static uint8_t fisker_south_replay = 0U;   // Pressed frames left to hand on after a short press
 
 static bool fisker_hold_south(CANPacket_t *to_send) {
   uint8_t south = to_send->data[4] & 0x03U;                // MFS_RiBtnSouth 33|2
   bool modified = false;
   if (south != 0U) {
-    fisker_south_replay = 0U;
-    if ((south == 1U) && !fisker_south_long) {
-      if (fisker_south_held < FISKER_SOUTH_MAX_FRAMES) {
-        fisker_south_held++;
+    FK.south_replay = 0U;
+    if ((south == 1U) && !FK.south_long) {
+      if (FK.south_held < FISKER_SOUTH_MAX_FRAMES) {
+        FK.south_held++;
       }
     } else {
-      fisker_south_long = true;
+      FK.south_long = true;
     }
     to_send->data[4] &= 0xFCU;
     modified = true;
   } else {
-    if (!fisker_south_long && (fisker_south_held > 0U)) {
-      fisker_south_replay = fisker_south_held;
+    if (!FK.south_long && (FK.south_held > 0U)) {
+      FK.south_replay = FK.south_held;
     }
-    fisker_south_held = 0U;
-    fisker_south_long = false;
-    if (fisker_south_replay > 0U) {
-      fisker_south_replay--;
+    FK.south_held = 0U;
+    FK.south_long = false;
+    if (FK.south_replay > 0U) {
+      FK.south_replay--;
       to_send->data[4] |= 0x01U;
       modified = true;
     }
@@ -543,50 +571,37 @@ static bool fisker_hold_south(CANPacket_t *to_send) {
 #define FISKER_RESUME_CLICK   2U
 #define FISKER_RESUME_SETTLE  3U
 #define FISKER_TRIGGER_NONE   0U
+#define FISKER_UNIT_UNKNOWN 0xFFU
 #define FISKER_TRIGGER_NORTH  1U
 #define FISKER_TRIGGER_EAST   2U
-#define FISKER_UNIT_UNKNOWN 0xFFU
-static uint8_t fisker_dash_unit = FISKER_UNIT_UNKNOWN;  // ICC_DispVehSpdUnit 0=KMH 1=MPH, until seen unknown
-static uint8_t fisker_set_speed = 255U;    // ADAS_AccTrgSpdDisp (0x31C), 255 = none
-static uint8_t fisker_resume_target = 0U;  // the set speed to roll to: the speed at the press, in the dash unit
-static bool fisker_roll_press_prev = false;
-static bool fisker_roll_cancel = false;    // the current press started with ACC engaged
-static bool fisker_north_prev = false;
-static bool fisker_resume_east_prev = false;
-static uint8_t fisker_resume_trigger = FISKER_TRIGGER_NONE;  // North/East that started it, while still held
-static uint8_t fisker_resume = FISKER_RESUME_IDLE;
-static uint8_t fisker_resume_frames = 0U;
-static uint8_t fisker_resume_clicks = 0U;  // clicks left in this round
-static uint8_t fisker_resume_rounds = 0U;
-static bool fisker_resume_up = true;
 
 static void fisker_track_set_speed(const CANPacket_t *to_send) {
-  fisker_set_speed = to_send->data[2];     // ADAS_AccTrgSpdDisp 23|8, in the dash unit
+  FK.set_speed = to_send->data[2];     // ADAS_AccTrgSpdDisp 23|8, in the dash unit
 }
 
 // the car's speed now, in the dash unit (ICC_DispVehSpdUnit), rounded; 0 until the unit is known
 static uint8_t fisker_speed_in_dash_unit(void) {
   uint8_t ret = 0U;
-  if (fisker_dash_unit != FISKER_UNIT_UNKNOWN) {
-    float kph = ((float)vehicle_speed.values[0] / VEHICLE_SPEED_FACTOR) * 3.6f;
-    float v = (fisker_dash_unit == 1U) ? (kph / 1.609344f) : kph;
-    ret = (uint8_t)SAFETY_MIN(ROUND(v), 254);
+  if (FK.dash_unit != FISKER_UNIT_UNKNOWN) {
+    float kph = ((float)safety.vehicle_speed.values[0] / VEHICLE_SPEED_FACTOR) * 3.6f;
+    float v = (FK.dash_unit == 1U) ? (kph / 1.609344f) : kph;
+    ret = (uint8_t)safety_min_int(ROUND(v), 254);
   }
   return ret;
 }
 
 static void fisker_resume_start_round(void) {
-  if ((fisker_set_speed == 0U) || (fisker_set_speed == 255U) || (fisker_set_speed == fisker_resume_target) ||
-      (fisker_resume_rounds >= FISKER_RESUME_MAX_ROUNDS)) {
-    fisker_resume = FISKER_RESUME_IDLE;
+  if ((FK.set_speed == 0U) || (FK.set_speed == 255U) || (FK.set_speed == FK.resume_target) ||
+      (FK.resume_rounds >= FISKER_RESUME_MAX_ROUNDS)) {
+    FK.resume = FISKER_RESUME_IDLE;
   } else {
-    fisker_resume_up = fisker_set_speed < fisker_resume_target;
-    uint8_t n = fisker_resume_up ? (fisker_resume_target - fisker_set_speed) : (fisker_set_speed - fisker_resume_target);
-    fisker_resume_clicks = SAFETY_MIN(n, FISKER_RESUME_MAX_CLICKS);
-    fisker_resume_rounds++;
-    fisker_resume = FISKER_RESUME_CLICK;
+    FK.resume_up = FK.set_speed < FK.resume_target;
+    uint8_t n = FK.resume_up ? (FK.resume_target - FK.set_speed) : (FK.set_speed - FK.resume_target);
+    FK.resume_clicks = safety_min_int(n, FISKER_RESUME_MAX_CLICKS);
+    FK.resume_rounds++;
+    FK.resume = FISKER_RESUME_CLICK;
   }
-  fisker_resume_frames = 0U;
+  FK.resume_frames = 0U;
 }
 
 static bool fisker_roll_resume(CANPacket_t *to_send) {
@@ -595,77 +610,77 @@ static bool fisker_roll_resume(CANPacket_t *to_send) {
   bool east = ((to_send->data[4] >> 4) & 0x03U) != 0U;                   // MFS_RiBtnEast 37|2
   bool rest = ((to_send->data[4] & 0x0FU) != 0U) ||                      // RiBtnWest/South
               ((to_send->data[5] & 0x3FU) != 0U);                        // RiRollUp/RiRollDwn
-  bool rising = press && !fisker_roll_press_prev;
-  bool north_rising = north && !fisker_north_prev;
-  bool east_rising = east && !fisker_resume_east_prev;
-  fisker_roll_press_prev = press;
-  fisker_north_prev = north;
-  fisker_resume_east_prev = east;
-  if (((fisker_resume_trigger == FISKER_TRIGGER_NORTH) && !north) || ((fisker_resume_trigger == FISKER_TRIGGER_EAST) && !east)) {
-    fisker_resume_trigger = FISKER_TRIGGER_NONE;
+  bool rising = press && !FK.roll_press_prev;
+  bool north_rising = north && !FK.north_prev;
+  bool east_rising = east && !FK.resume_east_prev;
+  FK.roll_press_prev = press;
+  FK.north_prev = north;
+  FK.resume_east_prev = east;
+  if (((FK.resume_trigger == FISKER_TRIGGER_NORTH) && !north) || ((FK.resume_trigger == FISKER_TRIGGER_EAST) && !east)) {
+    FK.resume_trigger = FISKER_TRIGGER_NONE;
   }
-  bool other = rest || press || (north && (fisker_resume_trigger != FISKER_TRIGGER_NORTH)) ||
-               (east && (fisker_resume_trigger != FISKER_TRIGGER_EAST));
+  bool other = rest || press || (north && (FK.resume_trigger != FISKER_TRIGGER_NORTH)) ||
+               (east && (FK.resume_trigger != FISKER_TRIGGER_EAST));
   bool modified = false;
 
   if (rising) {
-    fisker_roll_cancel = cruise_engaged_prev && (fisker_resume == FISKER_RESUME_IDLE);
+    FK.roll_cancel = safety.cruise_engaged_prev && (FK.resume == FISKER_RESUME_IDLE);
   } else if (!press) {
-    fisker_roll_cancel = false;
+    FK.roll_cancel = false;
   } else {
   }
-  if (fisker_roll_cancel) {
+  if (FK.roll_cancel) {
     to_send->data[3] = (uint8_t)((to_send->data[3] & 0x9FU) | 0x20U);    // MFS_RiBtnNorth = 1 (Pressed)
     modified = true;
   } else {
-    if (fisker_resume != FISKER_RESUME_IDLE) {
-      bool engaging = fisker_resume == FISKER_RESUME_ENGAGE;
-      if (brake_pressed || other || (!engaging && !cruise_engaged_prev)) {
-        fisker_resume = FISKER_RESUME_IDLE;
-        fisker_resume_trigger = FISKER_TRIGGER_NONE;
+    if (FK.resume != FISKER_RESUME_IDLE) {
+      bool engaging = FK.resume == FISKER_RESUME_ENGAGE;
+      if (safety.brake_pressed || other || (!engaging && !safety.cruise_engaged_prev)) {
+        FK.resume = FISKER_RESUME_IDLE;
+        FK.resume_trigger = FISKER_TRIGGER_NONE;
       }
-    } else if ((north_rising != east_rising) && !cruise_engaged_prev && !brake_pressed && !rest && !press &&
-               (vehicle_speed.min >= ROUND(FISKER_RESUME_MIN_SPEED * VEHICLE_SPEED_FACTOR)) &&
+    } else if ((north_rising != east_rising) && !safety.cruise_engaged_prev && !safety.brake_pressed && !rest && !press &&
+               (safety.vehicle_speed.min >= ROUND(FISKER_RESUME_MIN_SPEED * VEHICLE_SPEED_FACTOR)) &&
                (fisker_speed_in_dash_unit() != 0U)) {
-      fisker_resume_target = fisker_speed_in_dash_unit();
-      fisker_resume_trigger = north_rising ? FISKER_TRIGGER_NORTH : FISKER_TRIGGER_EAST;
-      fisker_resume = FISKER_RESUME_ENGAGE;
-      fisker_resume_frames = 0U;
-      fisker_resume_rounds = 0U;
+      FK.resume_target = fisker_speed_in_dash_unit();
+      FK.resume_trigger = north_rising ? FISKER_TRIGGER_NORTH : FISKER_TRIGGER_EAST;
+      FK.resume = FISKER_RESUME_ENGAGE;
+      FK.resume_frames = 0U;
+      FK.resume_rounds = 0U;
     } else {
     }
 
-    if (fisker_resume == FISKER_RESUME_ENGAGE) {
+    if (FK.resume == FISKER_RESUME_ENGAGE) {
       // the button itself goes to the ADAS untouched; wait for ACC, giving up once it's let go
-      if (cruise_engaged_prev) {
-        fisker_resume = FISKER_RESUME_SETTLE;   // let the set speed it engaged at come through first
-        fisker_resume_frames = 0U;
-      } else if (fisker_resume_trigger != FISKER_TRIGGER_NONE) {
-        fisker_resume_frames = 0U;
-      } else if (fisker_resume_frames >= FISKER_RESUME_ENGAGE_FRAMES) {
-        fisker_resume = FISKER_RESUME_IDLE;
+      if (safety.cruise_engaged_prev) {
+        FK.resume = FISKER_RESUME_SETTLE;   // let the set speed it engaged at come through first
+        FK.resume_frames = 0U;
+      } else if (FK.resume_trigger != FISKER_TRIGGER_NONE) {
+        FK.resume_frames = 0U;
+      } else if (FK.resume_frames >= FISKER_RESUME_ENGAGE_FRAMES) {
+        FK.resume = FISKER_RESUME_IDLE;
       } else {
-        fisker_resume_frames++;
+        FK.resume_frames++;
       }
-    } else if (fisker_resume == FISKER_RESUME_CLICK) {
+    } else if (FK.resume == FISKER_RESUME_CLICK) {
       // a click is one frame with the roller moved one step, then one at rest
-      if ((fisker_resume_frames & 1U) == 0U) {
-        to_send->data[5] = (uint8_t)((to_send->data[5] & 0xC0U) | (fisker_resume_up ? 0x01U : 0x08U));
+      if ((FK.resume_frames & 1U) == 0U) {
+        to_send->data[5] = (uint8_t)((to_send->data[5] & 0xC0U) | (FK.resume_up ? 0x01U : 0x08U));
         modified = true;
-        fisker_resume_clicks--;
-      } else if (fisker_resume_clicks == 0U) {
-        fisker_resume = FISKER_RESUME_SETTLE;
-        fisker_resume_frames = 0U;
+        FK.resume_clicks--;
+      } else if (FK.resume_clicks == 0U) {
+        FK.resume = FISKER_RESUME_SETTLE;
+        FK.resume_frames = 0U;
       } else {
       }
-      if (fisker_resume == FISKER_RESUME_CLICK) {
-        fisker_resume_frames++;
+      if (FK.resume == FISKER_RESUME_CLICK) {
+        FK.resume_frames++;
       }
-    } else if (fisker_resume == FISKER_RESUME_SETTLE) {
-      if (fisker_resume_trigger == FISKER_TRIGGER_NONE) {   // no clicks while North/East is still held
-        fisker_resume_frames++;
+    } else if (FK.resume == FISKER_RESUME_SETTLE) {
+      if (FK.resume_trigger == FISKER_TRIGGER_NONE) {   // no clicks while North/East is still held
+        FK.resume_frames++;
       }
-      if (fisker_resume_frames >= FISKER_RESUME_SETTLE_FRAMES) {
+      if (FK.resume_frames >= FISKER_RESUME_SETTLE_FRAMES) {
         fisker_resume_start_round();
       }
     } else {
@@ -689,7 +704,7 @@ static void fisker_fixup_mfs(CANPacket_t *to_send) {
 // 0, region 0, traffic on the right, map provider N/A; 2026-10-28 drive), so with auto speed on
 // a 30 mph sign set ACC to 30 km/h (20 mph on the cluster) and ADAS_SpeedLimitUnit read KPH.
 // fisker_fwd_modify rewrites these fields on their way to the ADAS, per the user's settings
-// (FiskerSpeedLimitUnit, FiskerTrafficSide, FiskerCountryCode params -> current_safety_param_sp,
+// (FiskerSpeedLimitUnit, FiskerTrafficSide, FiskerCountryCode params -> safety_setup.current_safety_param_sp,
 // applied at the next safety init). 0x362 has no E2E, so nothing needs re-stamping.
 #define FISKER_META_UNIT_FOLLOW_DASH  0U   // ICC_DispVehSpdUnit (0x531), once one has been seen
 #define FISKER_META_UNIT_MPH          1U
@@ -698,17 +713,14 @@ static void fisker_fixup_mfs(CANPacket_t *to_send) {
 #define FISKER_META_SIDE_PASSTHROUGH  0U
 #define FISKER_META_SIDE_LEFT         1U
 #define FISKER_META_SIDE_RIGHT        2U
-static uint8_t fisker_meta_unit_mode = FISKER_META_UNIT_FOLLOW_DASH;
-static uint8_t fisker_meta_side = FISKER_META_SIDE_PASSTHROUGH;
-static uint16_t fisker_meta_country = 0U;      // ISO 3166-1 numeric; 0 = pass through
 
 static void fisker_fixup_adasis_meta(CANPacket_t *to_send) {
   uint8_t unit = FISKER_UNIT_UNKNOWN;
-  if (fisker_meta_unit_mode == FISKER_META_UNIT_FOLLOW_DASH) {
-    unit = fisker_dash_unit;
-  } else if (fisker_meta_unit_mode == FISKER_META_UNIT_MPH) {
+  if (FK.meta_unit_mode == FISKER_META_UNIT_FOLLOW_DASH) {
+    unit = FK.dash_unit;
+  } else if (FK.meta_unit_mode == FISKER_META_UNIT_MPH) {
     unit = 1U;
-  } else if (fisker_meta_unit_mode == FISKER_META_UNIT_KMH) {
+  } else if (FK.meta_unit_mode == FISKER_META_UNIT_KMH) {
     unit = 0U;
   } else {
   }
@@ -718,15 +730,15 @@ static void fisker_fixup_adasis_meta(CANPacket_t *to_send) {
     to_send->data[7] &= (uint8_t)~0x10U;
   } else {
   }
-  if (fisker_meta_side == FISKER_META_SIDE_LEFT) {
+  if (FK.meta_side == FISKER_META_SIDE_LEFT) {
     to_send->data[4] &= 0x7FU;                   // ICC_MetaDrvSide 39|1: 0=left
-  } else if (fisker_meta_side == FISKER_META_SIDE_RIGHT) {
+  } else if (FK.meta_side == FISKER_META_SIDE_RIGHT) {
     to_send->data[4] |= 0x80U;
   } else {
   }
-  if (fisker_meta_country != 0U) {               // ICC_MetaCountryCode 1|10: byte 0 bits 1-0, byte 1
-    to_send->data[0] = (uint8_t)((to_send->data[0] & 0xFCU) | ((fisker_meta_country >> 8) & 0x03U));
-    to_send->data[1] = (uint8_t)(fisker_meta_country & 0xFFU);
+  if (FK.meta_country != 0U) {               // ICC_MetaCountryCode 1|10: byte 0 bits 1-0, byte 1
+    to_send->data[0] = (uint8_t)((to_send->data[0] & 0xFCU) | ((FK.meta_country >> 8) & 0x03U));
+    to_send->data[1] = (uint8_t)(FK.meta_country & 0xFFU);
   }
 }
 
@@ -735,47 +747,47 @@ static void fisker_rx_hook(const CANPacket_t *msg) {
     // EPS_0x1C2: measured steering wheel angle (BE 16-bit @ start 23 -> bytes 2,3).
     if (msg->addr == 0x1C2U) {
       int raw = (msg->data[2] << 8) | msg->data[3];
-      update_sample(&angle_meas, raw - FISKER_ANGLE_ZERO_CAN);
+      update_sample(&safety.angle_meas, raw - FISKER_ANGLE_ZERO_CAN);
 
       // While openpilot is NOT injecting steering (OEM 0x1D0 passing through to the EPS),
       // keep the angle rate-limiter's baseline tracking the measured wheel angle. The
       // generic reset in steer_angle_cmd_checks only fires when controls aren't allowed,
-      // but on this port cruise (controls_allowed) stays on through the not-steering
-      // window, so without this desired_angle_last freezes at the last commanded value.
+      // but on this port cruise (safety.controls_allowed) stays on through the not-steering
+      // window, so without this safety.desired_angle_last freezes at the last commanded value.
       // At re-engage the rate check would then crawl from that stale value and reject
       // every candidate for ~10 frames — the EPS sees the gap and aborts (observed
       // on-vehicle 2026-10-25: engage bursts of dropped frames with controlsAllowed=True
       // and a tiny commanded-vs-measured gap). Syncing to measured whenever we're not
       // armed makes the first re-engage command land within one frame's rate limit.
       if (!fisker_cand_armed()) {
-        desired_angle_last = SAFETY_CLAMP(angle_meas.values[0], -FISKER_MAX_ANGLE_CAN, FISKER_MAX_ANGLE_CAN);
+        safety.desired_angle_last = safety_clamp_int(safety.angle_meas.values[0], -FISKER_MAX_ANGLE_CAN, FISKER_MAX_ANGLE_CAN);
       }
     }
 
     // EPS_0x1C4: driver steering torque magnitude (BE 12-bit @ start 23 -> bytes 2, hi-nibble 3).
     if (msg->addr == 0x1C4U) {
       int torque = (msg->data[2] << 4) | (msg->data[3] >> 4);
-      update_sample(&torque_driver, torque);
+      update_sample(&safety.torque_driver, torque);
     }
 
     // ESP_0x318: vehicle speed (BE 16-bit @ start 47 -> bytes 5,6, 0.1 km/h) + brake pedal.
     if (msg->addr == 0x318U) {
       float speed = ((msg->data[5] << 8) | msg->data[6]) * 0.1f * KPH_TO_MS;
       UPDATE_VEHICLE_SPEED(speed);
-      brake_pressed = ((msg->data[1] >> 6) & 0x1U) != 0U;  // ESP_BrkPedlSts @ bit 14
+      safety.brake_pressed = ((msg->data[1] >> 6) & 0x1U) != 0U;  // ESP_BrkPedlSts @ bit 14
     }
 
-    // ESP_0x115: front-right wheel speed (BE 14-bit @ start 21) -> vehicle_moving.
+    // ESP_0x115: front-right wheel speed (BE 14-bit @ start 21) -> safety.vehicle_moving.
     if (msg->addr == 0x115U) {
       int whl_rf = ((msg->data[1] & 0x3FU) << 8) | msg->data[2];
-      vehicle_moving = whl_rf > 0;
+      safety.vehicle_moving = whl_rf > 0;
     }
 
     // VCU_0x358: VCU basic cruise state (VCU_Sts_CC_ICC, 4-bit @ start 35 -> data[4]
     // low nibble). The only cruise on cars without ACC coded; only an rx check (so only
     // reaching this hook) with FISKER_PARAM_SP_VCU_BASIC_CRUISE.
     if (msg->addr == 0x358U) {
-      fisker_vcu_cc_state = msg->data[4] & 0x0FU;
+      FK.vcu_cc_state = msg->data[4] & 0x0FU;
       fisker_update_cruise();
     }
 
@@ -788,7 +800,7 @@ static void fisker_rx_hook(const CANPacket_t *msg) {
     // two sides in lockstep.
     if (msg->addr == 0x514U) {
       int rbs = msg->data[4] & 0x03U;
-      mads_button_press = (rbs == 2) ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
+      safety.mads_button_press = (rbs == 2) ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
     }
   }
 
@@ -806,12 +818,12 @@ static void fisker_rx_hook(const CANPacket_t *msg) {
   // Treat every state where the ACC controller is commanding the car as engaged:
   // Active(3), Override(4), and the three Standstill_* holds (5, 6, 11).
   //
-  // acc_main_on is intentionally NOT set from either cruise state on fisker (the
+  // safety.acc_main_on is intentionally NOT set from either cruise state on fisker (the
   // full 2-step-ACC rationale applies to both sources: RiBtnNorth → cc_state 0→2 must not falling-edge MADS, and brake → 3→2
   // must not disengage MADS while steering_mode_on_brake=Remain Active).
   if (msg->bus == 2U) {
     if (msg->addr == 0x313U) {
-      fisker_adas_cc_state = msg->data[4] & 0x0FU;
+      FK.adas_cc_state = msg->data[4] & 0x0FU;
       fisker_update_cruise();
       fisker_update_acc_fault_filter();
     }
@@ -849,14 +861,14 @@ static bool fisker_tx_hook(const CANPacket_t *msg) {
   bool tx = true;
 
   // Steering angle command (0x1D0). 0x1D0 carries no explicit enable bit, so the
-  // steer-active state is derived from (controls_allowed || controls_allowed_lateral) —
+  // steer-active state is derived from (safety.controls_allowed || safety.controls_allowed_lateral) —
   // openpilot only transmits this frame when it intends to steer, and the MADS gate
   // opens the lateral path even without cruise engaged.
   if (msg->addr == 0x1D0U) {
     int raw_angle = (msg->data[2] << 8) | msg->data[3];
     int desired_angle = raw_angle - FISKER_ANGLE_ZERO_CAN;
 
-    if (steer_angle_cmd_checks(desired_angle, controls_allowed || controls_allowed_lateral, FISKER_STEERING_LIMITS)) {
+    if (steer_angle_cmd_checks(desired_angle, safety.controls_allowed || safety.controls_allowed_lateral, FISKER_STEERING_LIMITS)) {
       tx = false;
     }
   }
@@ -867,7 +879,7 @@ static bool fisker_tx_hook(const CANPacket_t *msg) {
   // ADAS_LatCtrl_Req @ 31|2 -> data[3] bits 7..6 (0=Not_active, 1=Angle_request_active).
   if (msg->addr == 0x1C0U) {
     int lat_req = (msg->data[3] >> 6) & 0x03U;
-    if ((lat_req != 0) && !(controls_allowed || controls_allowed_lateral)) {
+    if ((lat_req != 0) && !(safety.controls_allowed || safety.controls_allowed_lateral)) {
       tx = false;
     }
   }
@@ -893,12 +905,12 @@ static bool fisker_tx_hook(const CANPacket_t *msg) {
   if ((msg->addr == FISKER_LAT_CANDIDATE_ADDR) && (msg->bus == 1U)) {
     int raw_angle = (msg->data[2] << 8) | msg->data[3];
     int desired_angle = raw_angle - FISKER_ANGLE_ZERO_CAN;
-    bool angle_ok = !steer_angle_cmd_checks(desired_angle, controls_allowed || controls_allowed_lateral, FISKER_STEERING_LIMITS);
-    const FiskerCandidate *c = fisker_cand_store(fisker_cand, msg, angle_ok);
-    fisker_cand_last_rx = c->rx_ts;
+    bool angle_ok = !steer_angle_cmd_checks(desired_angle, safety.controls_allowed || safety.controls_allowed_lateral, FISKER_STEERING_LIMITS);
+    const FiskerCandidate *c = fisker_cand_store(FK.cand, msg, angle_ok);
+    FK.cand_last_rx = c->rx_ts;
     // Candidates keep the lateral relay fresh too (they mean "we're steering"), so OEM's
     // 0x1C0 stays blocked bus 2 -> bus 0 while we inject our own 0x1C0.
-    fisker_lat_tx_last = c->rx_ts;
+    FK.lat_tx_last = c->rx_ts;
     tx = false;  // panda-internal: never transmit onto the radar link
   }
 
@@ -907,28 +919,28 @@ static bool fisker_tx_hook(const CANPacket_t *msg) {
   // against the Hydra's own frame.
   if ((msg->addr == FISKER_ACCEL_CANDIDATE_ADDR) && (msg->bus == 1U)) {
     bool accel_ok = fisker_accel_valid(msg->data) && (fisker_get_accel(msg->data) >= FISKER_STOP_ACCEL_FLOOR);
-    const FiskerCandidate *c = fisker_cand_store(fisker_accel_cand, msg, accel_ok);
-    fisker_accel_cand_last_rx = c->rx_ts;
+    const FiskerCandidate *c = fisker_cand_store(FK.accel_cand, msg, accel_ok);
+    FK.accel_cand_last_rx = c->rx_ts;
     tx = false;
   }
 
   // ICC settings spoof (0x52A, bus 2): record the TX timestamp so the fwd_hook knows
   // whether the ICC's own 0x52A should still be blocked bus 0 -> bus 2.
   if ((msg->addr == 0x52AU) && (msg->bus == 2U)) {
-    fisker_icc_settings_tx_last = microsecond_timer_get();
-    fisker_icc_lka_setting_sent = msg->data[2] & 0x03U;  // ICC_LKASetting 17|2
+    FK.icc_settings_tx_last = safety_ts;
+    FK.icc_lka_setting_sent = msg->data[2] & 0x03U;  // ICC_LKASetting 17|2
   }
   // ICC_0x35B settings relay (bus 2): record the TX timestamp so the fwd_hook knows
   // whether the ICC's own 0x35B should still be blocked bus 0 -> bus 2.
   if ((msg->addr == 0x35BU) && (msg->bus == 2U)) {
-    fisker_icc_0x35b_tx_last = microsecond_timer_get();
-    fisker_icc_0x35b_tx_seen = true;
+    FK.icc_0x35b_tx_last = safety_ts;
+    FK.icc_0x35b_tx_seen = true;
   }
   // Lateral activation (0x1C0, bus 0): record the TX timestamp so the fwd_hook keeps
   // blocking OEM 0x1C0 bus 2 → bus 0 across the engaged window and the fade. (0x1D0 is
   // now handled by the candidate pool above, not a direct bus-0 TX.)
   if ((msg->addr == 0x1C0U) && (msg->bus == 0U)) {
-    fisker_lat_tx_last = microsecond_timer_get();
+    FK.lat_tx_last = safety_ts;
   }
 
   return tx;
@@ -943,14 +955,14 @@ static bool fisker_fwd_modify(CANPacket_t *to_send) {
   // adds no liveness requirement on it. VCU_GearSig 27|4: 4=D 6=E 7=S.
   if ((to_send->addr == 0x214U) && (to_send->bus == 0U)) {
     uint8_t gear = to_send->data[3] & 0x0FU;
-    fisker_gear_forward = (gear == 4U) || (gear == 6U) || (gear == 7U);
+    FK.gear_forward = (gear == 4U) || (gear == 6U) || (gear == 7U);
     fisker_update_acc_fault_filter();
   }
   if ((to_send->addr == 0x317U) && (to_send->bus == 2U)) {
     fisker_filter_dash_warnings(to_send);
   }
   if ((to_send->addr == 0x314U) && (to_send->bus == 2U)) {
-    fisker_lka_sts = (to_send->data[2] >> 4) & 0x0FU;  // ADAS_LKASts 23|4
+    FK.lka_sts = (to_send->data[2] >> 4) & 0x0FU;  // ADAS_LKASts 23|4
     fisker_update_bsd_filter(to_send);
   }
   if ((to_send->addr == 0x31AU) && (to_send->bus == 2U)) {
@@ -958,7 +970,7 @@ static bool fisker_fwd_modify(CANPacket_t *to_send) {
   }
   // ICC_0x531 (bus 0 -> ADAS): the dash unit, for the 0x362 fix-up. ICC_DispVehSpdUnit 48|1.
   if ((to_send->addr == 0x531U) && (to_send->bus == 0U)) {
-    fisker_dash_unit = to_send->data[6] & 0x01U;
+    FK.dash_unit = to_send->data[6] & 0x01U;
   }
   if ((to_send->addr == 0x362U) && (to_send->bus == 0U)) {
     fisker_fixup_adasis_meta(to_send);
@@ -971,7 +983,7 @@ static bool fisker_fwd_modify(CANPacket_t *to_send) {
   }
   if ((to_send->addr == 0x1D0U) && (to_send->bus == 2U) && fisker_cand_armed()) {
     // worst case is a one-frame gap, never a bad MAC or counter
-    const FiskerCandidate *c = fisker_cand_find(fisker_cand, to_send);
+    const FiskerCandidate *c = fisker_cand_find(FK.cand, to_send);
     if ((c != NULL) && c->ok) {
       for (int i = 0; i < 8; i++) {
         to_send->data[i] = c->data[i];
@@ -980,7 +992,7 @@ static bool fisker_fwd_modify(CANPacket_t *to_send) {
       emit = false;  // armed but nothing valid to send this frame -> gap
     }
   }
-  if ((to_send->addr == 0x121U) && (to_send->bus == 2U) && fisker_stop_assist) {
+  if ((to_send->addr == 0x121U) && (to_send->bus == 2U) && FK.stop_assist) {
     fisker_stop_assist_modify(to_send);
   }
   return emit;
@@ -1025,7 +1037,7 @@ static safety_config fisker_init(uint16_t param) {
   // ADAS_0x313 on bus 2 (cam side) is the ADAS ACC state (ADAS_Sts_ACC_ICC), the cruise source since we
   // spoof ICC_0x52A into ADAS ACC mode. MFS_0x514 (MFSS buttons) carries MFS_RiBtnSouth, the MADS trigger.
   // The safety framework gates rx_hook execution on rx_checks membership, so both must be here for
-  // pcm_cruise_check and mads_button_press to fire.
+  // pcm_cruise_check and safety.mads_button_press to fire.
   #define FISKER_COMMON_RX_CHECKS \
     {.msg = {{0x115, 0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* wheel speeds */ \
     {.msg = {{0x318, 0, 8,  50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* speed + brake */ \
@@ -1041,96 +1053,96 @@ static safety_config fisker_init(uint16_t param) {
   // openpilotLongitudinalControl behind AlphaLongitudinalEnabled, so this is only reachable
   // by an explicit developer opt-in.
   const uint16_t FISKER_FLAG_LONGITUDINAL_CONTROL = 1;
-  fisker_longitudinal = GET_FLAG(param, FISKER_FLAG_LONGITUDINAL_CONTROL);
+  FK.longitudinal = GET_FLAG(param, FISKER_FLAG_LONGITUDINAL_CONTROL);
   // Stop assist only makes sense with the car's own ACC driving
   const uint16_t FISKER_FLAG_STOP_ASSIST = 4;
-  fisker_stop_assist = GET_FLAG(param, FISKER_FLAG_STOP_ASSIST) && !fisker_longitudinal;
+  FK.stop_assist = GET_FLAG(param, FISKER_FLAG_STOP_ASSIST) && !FK.longitudinal;
   const uint16_t FISKER_PARAM_SP_VCU_BASIC_CRUISE = 1;
-  fisker_vcu_basic_cruise = GET_FLAG(current_safety_param_sp, FISKER_PARAM_SP_VCU_BASIC_CRUISE);
+  FK.vcu_basic_cruise = GET_FLAG(safety_setup.current_safety_param_sp, FISKER_PARAM_SP_VCU_BASIC_CRUISE);
   // ADASIS META fix-up: bits 1-2 speed-limit unit, bits 3-4 traffic side, bits 5-14 country
-  fisker_meta_unit_mode = (uint8_t)((current_safety_param_sp >> 1) & 0x03U);
-  fisker_meta_side = (uint8_t)((current_safety_param_sp >> 3) & 0x03U);
-  fisker_meta_country = (uint16_t)((current_safety_param_sp >> 5) & 0x3FFU);
-  fisker_dash_unit = FISKER_UNIT_UNKNOWN;
-  fisker_adas_cc_state = 0;
-  fisker_gear_forward = true;
-  fisker_acc_failing = false;
-  fisker_acc_fail_start = 0U;
-  fisker_acc_fault_hideable = false;
-  fisker_acc_fault_hide_last = 0U;
-  fisker_acc_fault_text_hiding = false;
-  fisker_bsd_failing = false;
-  fisker_bsd_fail_start = 0U;
-  fisker_bsd_hideable = false;
-  fisker_bsd_hide_last = 0U;
-  fisker_bsd_text_hiding = false;
-  fisker_icc_lka_setting_sent = FISKER_LKA_SETTING_UNKNOWN;
-  fisker_lka_sts = 0U;
-  fisker_east_prev = false;
-  fisker_east_as_cancel = false;
-  fisker_south_held = 0U;
-  fisker_south_long = false;
-  fisker_south_replay = 0U;
-  fisker_set_speed = 255U;
-  fisker_resume_target = 0U;
-  fisker_roll_press_prev = false;
-  fisker_roll_cancel = false;
-  fisker_resume = FISKER_RESUME_IDLE;
-  fisker_resume_frames = 0U;
-  fisker_resume_clicks = 0U;
-  fisker_resume_rounds = 0U;
-  fisker_resume_up = true;
+  FK.meta_unit_mode = (uint8_t)((safety_setup.current_safety_param_sp >> 1) & 0x03U);
+  FK.meta_side = (uint8_t)((safety_setup.current_safety_param_sp >> 3) & 0x03U);
+  FK.meta_country = (uint16_t)((safety_setup.current_safety_param_sp >> 5) & 0x3FFU);
+  FK.dash_unit = FISKER_UNIT_UNKNOWN;
+  FK.adas_cc_state = 0;
+  FK.gear_forward = true;
+  FK.acc_failing = false;
+  FK.acc_fail_start = 0U;
+  FK.acc_fault_hideable = false;
+  FK.acc_fault_hide_last = 0U;
+  FK.acc_fault_text_hiding = false;
+  FK.bsd_failing = false;
+  FK.bsd_fail_start = 0U;
+  FK.bsd_hideable = false;
+  FK.bsd_hide_last = 0U;
+  FK.bsd_text_hiding = false;
+  FK.icc_lka_setting_sent = FISKER_LKA_SETTING_UNKNOWN;
+  FK.lka_sts = 0U;
+  FK.east_prev = false;
+  FK.east_as_cancel = false;
+  FK.south_held = 0U;
+  FK.south_long = false;
+  FK.south_replay = 0U;
+  FK.set_speed = 255U;
+  FK.resume_target = 0U;
+  FK.roll_press_prev = false;
+  FK.roll_cancel = false;
+  FK.resume = FISKER_RESUME_IDLE;
+  FK.resume_frames = 0U;
+  FK.resume_clicks = 0U;
+  FK.resume_rounds = 0U;
+  FK.resume_up = true;
   // No candidates carry over from a previous safety mode init.
-  fisker_cand_last_rx = 0U;
-  fisker_accel_cand_last_rx = 0U;
+  FK.cand_last_rx = 0U;
+  FK.accel_cand_last_rx = 0U;
   for (uint32_t w = 0U; w < 64U; w++) {
     for (uint32_t i = 0U; i < FISKER_CAND_SLOTS; i++) {
-      fisker_cand[w][i].used = false;
-      fisker_accel_cand[w][i].used = false;
+      FK.cand[w][i].used = false;
+      FK.accel_cand[w][i].used = false;
     }
   }
-  fisker_accel_last_fwd = FISKER_ACCEL_MAX;   // until the Hydra's first frame, nothing can pass the step check
-  fisker_accel_last_sub = FISKER_ACCEL_MAX;
-  fisker_accel_last_sub_ts = 0U;
-  fisker_accel_sub_seen = false;
-  fisker_vcu_cc_state = 0;
+  FK.accel_last_fwd = FISKER_ACCEL_MAX;   // until the Hydra's first frame, nothing can pass the step check
+  FK.accel_last_sub = FISKER_ACCEL_MAX;
+  FK.accel_last_sub_ts = 0U;
+  FK.accel_sub_seen = false;
+  FK.vcu_cc_state = 0;
 
   // Initialize the ICC relay tracker. Seeding to "now" opens its window immediately so
   // the OEM's first bus-0 frame can't race openpilot's spoof — openpilot is already
   // pushing 0x52A spoofs by the time safety mode starts.
-  fisker_icc_settings_tx_last = microsecond_timer_get();
+  FK.icc_settings_tx_last = safety_ts;
   // Optional ICC_0x35B relay stays idle at init — the OEM's own 0x35B flows until
   // openpilot actually starts sending its overridden copy.
-  fisker_icc_0x35b_tx_last = 0U;
-  fisker_icc_0x35b_tx_seen = false;
+  FK.icc_0x35b_tx_last = 0U;
+  FK.icc_0x35b_tx_seen = false;
   // Lateral relay stays idle at init — carcontroller only starts TXing lateral
   // when MADS engages, and we want OEM 0x1D0/0x1C0 to flow through until then.
-  fisker_lat_tx_last = 0U;
+  FK.lat_tx_last = 0U;
 
   safety_config ret;
-  if (fisker_vcu_basic_cruise) {
+  if (FK.vcu_basic_cruise) {
     // With FiskerBasicCruise the VCU's basic cruise also engages (cars without ACC coded).
-    static RxCheck fisker_vcu_cruise_rx_checks[] = {
+    static const RxCheck fisker_vcu_cruise_rx_checks[] = {
       FISKER_COMMON_RX_CHECKS
       // VCU_0x358: VCU basic cruise state — the cruise source on cars without ACC coded.
       {.msg = {{0x358, 0, 8,  10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // VCU basic CC state
     };
     // cppcheck-suppress knownConditionTrueFalse
-    if (fisker_longitudinal) {
+    if (FK.longitudinal) {
       ret = BUILD_SAFETY_CFG(fisker_vcu_cruise_rx_checks, FISKER_LONG_TX_MSGS);
-    } else if (fisker_stop_assist) {
+    } else if (FK.stop_assist) {
       ret = BUILD_SAFETY_CFG(fisker_vcu_cruise_rx_checks, FISKER_STOP_ASSIST_TX_MSGS);
     } else {
       ret = BUILD_SAFETY_CFG(fisker_vcu_cruise_rx_checks, FISKER_TX_MSGS);
     }
   } else {
-    static RxCheck fisker_rx_checks[] = {
+    static const RxCheck fisker_rx_checks[] = {
       FISKER_COMMON_RX_CHECKS
     };
     // cppcheck-suppress knownConditionTrueFalse
-    if (fisker_longitudinal) {
+    if (FK.longitudinal) {
       ret = BUILD_SAFETY_CFG(fisker_rx_checks, FISKER_LONG_TX_MSGS);
-    } else if (fisker_stop_assist) {
+    } else if (FK.stop_assist) {
       ret = BUILD_SAFETY_CFG(fisker_rx_checks, FISKER_STOP_ASSIST_TX_MSGS);
     } else {
       ret = BUILD_SAFETY_CFG(fisker_rx_checks, FISKER_TX_MSGS);
@@ -1164,7 +1176,7 @@ static bool fisker_fwd_hook(int bus_num, int addr) {
     // the EPS during engagement.
     // Longitudinal (0x121) is unaffected by MADS — MADS is lateral-only. Only block the
     // OEM's accel when cruise is engaged and openpilot is driving longitudinal.
-    if (fisker_longitudinal && (addr == 0x121) && controls_allowed) {
+    if (FK.longitudinal && (addr == 0x121) && safety.controls_allowed) {
       block_msg = true;
     }
   }
@@ -1172,7 +1184,7 @@ static bool fisker_fwd_hook(int bus_num, int addr) {
     // ICC settings spoof (0x52A, ICC → ADAS/FCM): block the real ICC_0x52A from
     // reaching bus 2 while openpilot is TXing its overridden copy. The spoof is the
     // ENABLE for ACC — ADAS stays at ACC_Off until it sees our overridden byte 4 —
-    // so blocking must NOT be gated on controls_allowed (chicken-and-egg: cruise
+    // so blocking must NOT be gated on safety.controls_allowed (chicken-and-egg: cruise
     // can't enable because the spoof is gated on cruise). Time-based: block only
     // while openpilot has recently sent one of its own copies. If openpilot stops,
     // the ICC's original resumes flowing to ADAS cleanly.
@@ -1199,7 +1211,7 @@ static bool fisker_fwd_hook(int bus_num, int addr) {
     if ((addr == 0x1D0) || (addr == 0x1C0)) {
       block_msg = true;
     }
-    if (fisker_longitudinal && ((addr == 0x121) || (addr == 0x117) || (addr == 0x118))) {
+    if (FK.longitudinal && ((addr == 0x121) || (addr == 0x117) || (addr == 0x118))) {
       block_msg = true;
     }
     // (EPS_0x1C2 block disabled — see fiskercan.py / carcontroller.py comments.)
@@ -1207,10 +1219,12 @@ static bool fisker_fwd_hook(int bus_num, int addr) {
   return block_msg;
 }
 
-const safety_hooks fisker_hooks = {
+static const safety_hooks fisker_hooks = {
   .init = fisker_init,
   .rx = fisker_rx_hook,
   .tx = fisker_tx_hook,
   .fwd = fisker_fwd_hook,
   .fwd_modify = fisker_fwd_modify,
 };
+
+#endif  // SAFETY_MODES_FISKER_H

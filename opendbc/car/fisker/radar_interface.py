@@ -38,7 +38,9 @@ class RadarInterface(RadarInterfaceBase):
 
   def update(self, can_strings):
     if self.radar_off_can or (self.rcp is None):
-      return super().update(None)
+      # no radar: publish empty radar data at 20Hz to keep radard running, like the base class
+      self.frame += 1
+      return structs.RadarData() if self.frame % 5 == 0 else None
 
     vls = self.rcp.update(can_strings)
     self.updated_messages.update(vls)
@@ -46,12 +48,12 @@ class RadarInterface(RadarInterfaceBase):
     if self.trigger_msg not in self.updated_messages:
       return None
 
-    rr = self._update(self.updated_messages)
+    rr = self._update(self.rcp, self.updated_messages)
     self.updated_messages.clear()
 
     return rr
 
-  def _update(self, updated_messages):
+  def _update(self, rcp, updated_messages):
     ret = structs.RadarData()
     if self.rcp is None:
       return ret
