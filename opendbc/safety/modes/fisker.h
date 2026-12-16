@@ -57,6 +57,9 @@ typedef struct {
   uint8_t resume_target;  // the set speed to roll to: the speed at the press, in the dash unit
   bool roll_press_prev;
   bool roll_cancel;  // the current press started with ACC engaged
+  bool north_prev;
+  bool resume_east_prev;
+  uint8_t resume_trigger;  // North/East that started it, while still held
   uint8_t resume;
   uint8_t resume_frames;
   uint8_t resume_clicks;  // clicks left in this round
@@ -547,20 +550,19 @@ static bool fisker_hold_south(CANPacket_t *to_send) {
   return modified;
 }
 
-// ---- Right roller press = resume ACC at the current speed, or cancel it (0x514, bus 0 -> ADAS)
-// The car's own roller press resumes ACC at its last set speed, and North doesn't engage at the
-// car's speed either (route 0000008a: engaged at ~29 mph, set 21 mph). A press with ACC not
-// engaged, at FISKER_RESUME_MIN_SPEED or more and off the brake, is held back from the ADAS and
-// sent on as a North press instead (ACC only, so steering stays as it is), and once ACC is engaged
-// as roller clicks (one roller step is one unit of the set speed, ~0.1 s to take; route 0000008a)
+// ---- North/East at the current speed; right roller press cancels (0x514, bus 0 -> ADAS)
+// Engaging ACC never sets the car's speed: North and East bring back the last set speed (route
+// 0000008a: engaged at ~29 mph, set 21 mph), and so does the car's own roller press. When North or
+// East engages ACC (pressed with ACC not engaged, at FISKER_RESUME_MIN_SPEED or more, off the brake),
+// the press reaches the ADAS as it is, and once ACC is engaged and the button is let go the panda
+// adds roller clicks (one roller step is one unit of the set speed, ~0.1 s to take; route 0000008a)
 // until the set speed matches the car's speed at the press, rounded to the dash unit. Braking, ACC
-// dropping or any other right-side button ends it at once, and it gives up if ACC doesn't engage
-// within FISKER_RESUME_ENGAGE_FRAMES. A press that starts with ACC engaged reaches the ADAS as North
-// for as long as it is held, which cancels ACC (steering, like after braking, stays as it is).
-#define FISKER_UNIT_UNKNOWN 0xFFU
+// dropping or any other right-side button ends it at once, and it gives up if ACC hasn't engaged
+// FISKER_RESUME_ENGAGE_FRAMES after the button is let go. The roller press with ACC not engaged is
+// left to the car (resume at the last set speed); a press that starts with ACC engaged reaches the
+// ADAS as North for as long as it is held, which cancels ACC (steering, like after braking, stays).
 #define FISKER_RESUME_MIN_SPEED       (12.0f * KPH_TO_MS)   // the ADAS refuses ACC below ~10 km/h
-#define FISKER_RESUME_NORTH_FRAMES    2U                    // 0x514 is 20 Hz
-#define FISKER_RESUME_ENGAGE_FRAMES   20U                   // 1 s for ACC to engage
+#define FISKER_RESUME_ENGAGE_FRAMES   20U                   // 1 s after the button is let go for ACC to engage (0x514 is 20 Hz)
 #define FISKER_RESUME_SETTLE_FRAMES   4U                    // after engaging and after the clicks, for the set speed to catch up
 #define FISKER_RESUME_MAX_ROUNDS      2U                    // clicks, then one correction for a missed one
 #define FISKER_RESUME_MAX_CLICKS      80U
@@ -568,6 +570,10 @@ static bool fisker_hold_south(CANPacket_t *to_send) {
 #define FISKER_RESUME_ENGAGE  1U
 #define FISKER_RESUME_CLICK   2U
 #define FISKER_RESUME_SETTLE  3U
+#define FISKER_TRIGGER_NONE   0U
+#define FISKER_UNIT_UNKNOWN 0xFFU
+#define FISKER_TRIGGER_NORTH  1U
+#define FISKER_TRIGGER_EAST   2U
 
 static void fisker_track_set_speed(const CANPacket_t *to_send) {
   FK.set_speed = to_send->data[2];     // ADAS_AccTrgSpdDisp 23|8, in the dash unit
@@ -600,16 +606,22 @@ static void fisker_resume_start_round(void) {
 
 static bool fisker_roll_resume(CANPacket_t *to_send) {
   bool press = ((to_send->data[5] >> 6) & 0x03U) != 0U;                  // MFS_RiRollPress 47|2
-  bool other = (((to_send->data[3] >> 5) & 0x03U) != 0U) ||              // MFS_RiBtnNorth 30|2
-               ((to_send->data[4] & 0x3FU) != 0U) ||                     // RiBtnEast/West/South
-               ((to_send->data[5] & 0x3FU) != 0U);                       // RiRollUp/RiRollDwn
+  bool north = ((to_send->data[3] >> 5) & 0x03U) != 0U;                  // MFS_RiBtnNorth 30|2
+  bool east = ((to_send->data[4] >> 4) & 0x03U) != 0U;                   // MFS_RiBtnEast 37|2
+  bool rest = ((to_send->data[4] & 0x0FU) != 0U) ||                      // RiBtnWest/South
+              ((to_send->data[5] & 0x3FU) != 0U);                        // RiRollUp/RiRollDwn
   bool rising = press && !FK.roll_press_prev;
+  bool north_rising = north && !FK.north_prev;
+  bool east_rising = east && !FK.resume_east_prev;
   FK.roll_press_prev = press;
-  bool modified = false;
-  if (press) {
-    to_send->data[5] &= 0x3FU;    // never let the car's own resume (to its last set speed) in
-    modified = true;
+  FK.north_prev = north;
+  FK.resume_east_prev = east;
+  if (((FK.resume_trigger == FISKER_TRIGGER_NORTH) && !north) || ((FK.resume_trigger == FISKER_TRIGGER_EAST) && !east)) {
+    FK.resume_trigger = FISKER_TRIGGER_NONE;
   }
+  bool other = rest || press || (north && (FK.resume_trigger != FISKER_TRIGGER_NORTH)) ||
+               (east && (FK.resume_trigger != FISKER_TRIGGER_EAST));
+  bool modified = false;
 
   if (rising) {
     FK.roll_cancel = safety.cruise_engaged_prev && (FK.resume == FISKER_RESUME_IDLE);
@@ -625,11 +637,13 @@ static bool fisker_roll_resume(CANPacket_t *to_send) {
       bool engaging = FK.resume == FISKER_RESUME_ENGAGE;
       if (safety.brake_pressed || other || (!engaging && !safety.cruise_engaged_prev)) {
         FK.resume = FISKER_RESUME_IDLE;
+        FK.resume_trigger = FISKER_TRIGGER_NONE;
       }
-    } else if (rising && !safety.cruise_engaged_prev && !safety.brake_pressed && !other &&
+    } else if ((north_rising != east_rising) && !safety.cruise_engaged_prev && !safety.brake_pressed && !rest && !press &&
                (safety.vehicle_speed.min >= ROUND(FISKER_RESUME_MIN_SPEED * VEHICLE_SPEED_FACTOR)) &&
                (fisker_speed_in_dash_unit() != 0U)) {
       FK.resume_target = fisker_speed_in_dash_unit();
+      FK.resume_trigger = north_rising ? FISKER_TRIGGER_NORTH : FISKER_TRIGGER_EAST;
       FK.resume = FISKER_RESUME_ENGAGE;
       FK.resume_frames = 0U;
       FK.resume_rounds = 0U;
@@ -637,17 +651,15 @@ static bool fisker_roll_resume(CANPacket_t *to_send) {
     }
 
     if (FK.resume == FISKER_RESUME_ENGAGE) {
-      if (FK.resume_frames < FISKER_RESUME_NORTH_FRAMES) {
-        to_send->data[3] = (uint8_t)((to_send->data[3] & 0x9FU) | 0x20U);  // MFS_RiBtnNorth = 1 (Pressed)
-        modified = true;
-      } else if (safety.cruise_engaged_prev) {
+      // the button itself goes to the ADAS untouched; wait for ACC, giving up once it's let go
+      if (safety.cruise_engaged_prev) {
         FK.resume = FISKER_RESUME_SETTLE;   // let the set speed it engaged at come through first
+        FK.resume_frames = 0U;
+      } else if (FK.resume_trigger != FISKER_TRIGGER_NONE) {
         FK.resume_frames = 0U;
       } else if (FK.resume_frames >= FISKER_RESUME_ENGAGE_FRAMES) {
         FK.resume = FISKER_RESUME_IDLE;
       } else {
-      }
-      if (FK.resume == FISKER_RESUME_ENGAGE) {
         FK.resume_frames++;
       }
     } else if (FK.resume == FISKER_RESUME_CLICK) {
@@ -665,7 +677,9 @@ static bool fisker_roll_resume(CANPacket_t *to_send) {
         FK.resume_frames++;
       }
     } else if (FK.resume == FISKER_RESUME_SETTLE) {
-      FK.resume_frames++;
+      if (FK.resume_trigger == FISKER_TRIGGER_NONE) {   // no clicks while North/East is still held
+        FK.resume_frames++;
+      }
       if (FK.resume_frames >= FISKER_RESUME_SETTLE_FRAMES) {
         fisker_resume_start_round();
       }
