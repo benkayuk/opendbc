@@ -54,7 +54,7 @@ typedef struct {
   bool south_long;  // the current press has turned long (or invalid)
   uint8_t south_replay;  // Pressed frames left to hand on after a short press
   uint8_t set_speed;  // ADAS_AccTrgSpdDisp (0x31C), 255 = none
-  uint8_t last_set;  // the last set speed while engaged, 0 = none yet
+  uint8_t resume_target;  // the set speed to roll to: the speed at the press, in the dash unit
   bool roll_press_prev;
   bool roll_cancel;  // the current press started with ACC engaged
   uint8_t resume;
@@ -547,16 +547,17 @@ static bool fisker_hold_south(CANPacket_t *to_send) {
   return modified;
 }
 
-// ---- Right roller press = resume ACC at the last set speed, or cancel it (0x514, bus 0 -> ADAS)
-// The car does nothing with MFS_RiRollPress, and engaging ACC never brings back the speed it
-// was set to (route 0000008a: engaged at ~29 mph, set 21 mph). A press with ACC not engaged,
-// at FISKER_RESUME_MIN_SPEED or more and off the brake, is sent on as a North press (ACC only,
-// so steering stays as it is), and once ACC is engaged as roller clicks (one roller step is
-// one unit of the set speed, ~0.1 s to take; route 0000008a) until the set speed is back to
-// the last one ACC had while engaged this drive. Braking, ACC dropping or any other right-side
-// button ends it at once, and it gives up if ACC doesn't engage within FISKER_RESUME_ENGAGE_FRAMES.
-// A press that starts with ACC engaged reaches the ADAS as North for as long as it is held, which
-// cancels ACC (steering, like after braking, stays as it is).
+// ---- Right roller press = resume ACC at the current speed, or cancel it (0x514, bus 0 -> ADAS)
+// The car's own roller press resumes ACC at its last set speed, and North doesn't engage at the
+// car's speed either (route 0000008a: engaged at ~29 mph, set 21 mph). A press with ACC not
+// engaged, at FISKER_RESUME_MIN_SPEED or more and off the brake, is held back from the ADAS and
+// sent on as a North press instead (ACC only, so steering stays as it is), and once ACC is engaged
+// as roller clicks (one roller step is one unit of the set speed, ~0.1 s to take; route 0000008a)
+// until the set speed matches the car's speed at the press, rounded to the dash unit. Braking, ACC
+// dropping or any other right-side button ends it at once, and it gives up if ACC doesn't engage
+// within FISKER_RESUME_ENGAGE_FRAMES. A press that starts with ACC engaged reaches the ADAS as North
+// for as long as it is held, which cancels ACC (steering, like after braking, stays as it is).
+#define FISKER_UNIT_UNKNOWN 0xFFU
 #define FISKER_RESUME_MIN_SPEED       (12.0f * KPH_TO_MS)   // the ADAS refuses ACC below ~10 km/h
 #define FISKER_RESUME_NORTH_FRAMES    2U                    // 0x514 is 20 Hz
 #define FISKER_RESUME_ENGAGE_FRAMES   20U                   // 1 s for ACC to engage
@@ -569,20 +570,27 @@ static bool fisker_hold_south(CANPacket_t *to_send) {
 #define FISKER_RESUME_SETTLE  3U
 
 static void fisker_track_set_speed(const CANPacket_t *to_send) {
-  FK.set_speed = to_send->data[2];     // ADAS_AccTrgSpdDisp 23|8
-  if (safety.cruise_engaged_prev && (FK.resume == FISKER_RESUME_IDLE) &&
-      (FK.set_speed > 0U) && (FK.set_speed < 255U)) {
-    FK.last_set = FK.set_speed;
+  FK.set_speed = to_send->data[2];     // ADAS_AccTrgSpdDisp 23|8, in the dash unit
+}
+
+// the car's speed now, in the dash unit (ICC_DispVehSpdUnit), rounded; 0 until the unit is known
+static uint8_t fisker_speed_in_dash_unit(void) {
+  uint8_t ret = 0U;
+  if (FK.dash_unit != FISKER_UNIT_UNKNOWN) {
+    float kph = ((float)safety.vehicle_speed.values[0] / VEHICLE_SPEED_FACTOR) * 3.6f;
+    float v = (FK.dash_unit == 1U) ? (kph / 1.609344f) : kph;
+    ret = (uint8_t)safety_min_int(ROUND(v), 254);
   }
+  return ret;
 }
 
 static void fisker_resume_start_round(void) {
-  if ((FK.set_speed == 0U) || (FK.set_speed == 255U) || (FK.set_speed == FK.last_set) ||
+  if ((FK.set_speed == 0U) || (FK.set_speed == 255U) || (FK.set_speed == FK.resume_target) ||
       (FK.resume_rounds >= FISKER_RESUME_MAX_ROUNDS)) {
     FK.resume = FISKER_RESUME_IDLE;
   } else {
-    FK.resume_up = FK.set_speed < FK.last_set;
-    uint8_t n = FK.resume_up ? (FK.last_set - FK.set_speed) : (FK.set_speed - FK.last_set);
+    FK.resume_up = FK.set_speed < FK.resume_target;
+    uint8_t n = FK.resume_up ? (FK.resume_target - FK.set_speed) : (FK.set_speed - FK.resume_target);
     FK.resume_clicks = safety_min_int(n, FISKER_RESUME_MAX_CLICKS);
     FK.resume_rounds++;
     FK.resume = FISKER_RESUME_CLICK;
@@ -598,6 +606,10 @@ static bool fisker_roll_resume(CANPacket_t *to_send) {
   bool rising = press && !FK.roll_press_prev;
   FK.roll_press_prev = press;
   bool modified = false;
+  if (press) {
+    to_send->data[5] &= 0x3FU;    // never let the car's own resume (to its last set speed) in
+    modified = true;
+  }
 
   if (rising) {
     FK.roll_cancel = safety.cruise_engaged_prev && (FK.resume == FISKER_RESUME_IDLE);
@@ -614,8 +626,10 @@ static bool fisker_roll_resume(CANPacket_t *to_send) {
       if (safety.brake_pressed || other || (!engaging && !safety.cruise_engaged_prev)) {
         FK.resume = FISKER_RESUME_IDLE;
       }
-    } else if (rising && !safety.cruise_engaged_prev && (FK.last_set != 0U) && !safety.brake_pressed && !other &&
-               (safety.vehicle_speed.min >= ROUND(FISKER_RESUME_MIN_SPEED * VEHICLE_SPEED_FACTOR))) {
+    } else if (rising && !safety.cruise_engaged_prev && !safety.brake_pressed && !other &&
+               (safety.vehicle_speed.min >= ROUND(FISKER_RESUME_MIN_SPEED * VEHICLE_SPEED_FACTOR)) &&
+               (fisker_speed_in_dash_unit() != 0U)) {
+      FK.resume_target = fisker_speed_in_dash_unit();
       FK.resume = FISKER_RESUME_ENGAGE;
       FK.resume_frames = 0U;
       FK.resume_rounds = 0U;
@@ -685,7 +699,6 @@ static void fisker_fixup_mfs(CANPacket_t *to_send) {
 #define FISKER_META_SIDE_PASSTHROUGH  0U
 #define FISKER_META_SIDE_LEFT         1U
 #define FISKER_META_SIDE_RIGHT        2U
-#define FISKER_UNIT_UNKNOWN 0xFFU
 
 static void fisker_fixup_adasis_meta(CANPacket_t *to_send) {
   uint8_t unit = FISKER_UNIT_UNKNOWN;
@@ -1057,7 +1070,7 @@ static safety_config fisker_init(uint16_t param) {
   FK.south_long = false;
   FK.south_replay = 0U;
   FK.set_speed = 255U;
-  FK.last_set = 0U;
+  FK.resume_target = 0U;
   FK.roll_press_prev = false;
   FK.roll_cancel = false;
   FK.resume = FISKER_RESUME_IDLE;

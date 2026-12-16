@@ -725,7 +725,7 @@ class CarState(CarStateBase):
       self._prev_button_state[sig] = cur
     ret.buttonEvents = button_events
 
-    # Right roller press: the panda resumes ACC at the last set speed, or cancels it (fisker_roll_resume). Like
+    # Right roller press: the panda resumes ACC at the current speed, or cancels it (fisker_roll_resume). Like
     # North, it disarms MADS when steering is off, so a lingering East arm doesn't bring steering in with it.
     roll_press = int(mfs["MFS_RiRollPress"]) != 0
     if roll_press and not self._roll_press_prev and not ret.cruiseState.enabled and not self.mads_enabled:
