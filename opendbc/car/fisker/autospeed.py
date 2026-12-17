@@ -13,10 +13,11 @@ The request starts at the Hydra's own and moves to sunnypilot's at AUTOSPEED_JER
 the speed with the Hydra still Active, it goes back to the Hydra's at AUTOSPEED_JERK and stops there. The pedals, an
 emergency request or the ACC leaving Active hand back at once.
 
-Coming to a stop below AUTOSPEED_HANDOFF_SPEED: if the Hydra is braking at least as hard (it is stopping behind a
-lead and holds the car itself), its own request goes back at once. Otherwise the driver is asked to brake to finish
-the stop, as the Hydra has never stopped and held the car on our request, and from then on the request never goes
-back up by itself, so the car doesn't move off on its own: braking, the gas pedal or switching ACC off ends it.
+Stopping and holding: the Hydra holds the car at a standstill with ADAS_0x121 alone, asking for about -0.3 m/s²
+(route 00000028 seg 8: 27 s behind a stopped lead, ADAS_ESP_StandstillReq never set), so Autospeed stops the car and
+holds it the same way, through sunnypilot's stopping state (CP.stopAccel). After ~5 s at a standstill the Hydra goes
+from Active to its standstill wait (ADAS_Sts_ACC_ICC 5) and holds the car itself; Autospeed lets its request through
+then, and the carcontroller asks the panda for a resume press when sunnypilot wants to go (fisker_autospeed_resume).
 """
 from opendbc.car import DT_CTRL, structs
 from opendbc.car.fisker.values import CarControllerParams
@@ -27,22 +28,18 @@ AutospeedState = structs.CarStateSP.AutospeedState
 class Autospeed:
   def __init__(self):
     self.accel: float | None = None   # what we ask for while active, None when the Hydra's own goes through
-    self.handed_off = False
 
   def reset(self) -> None:
     self.accel = None
-    self.handed_off = False
 
   @property
   def state(self) -> AutospeedState:
-    if self.accel is None:
-      return AutospeedState.off
-    return AutospeedState.brakeToStop if self.handed_off else AutospeedState.active
+    return AutospeedState.off if self.accel is None else AutospeedState.active
 
-  def update(self, allowed: bool, active: bool, target: float, stopping: bool, hydra_accel: float, v_ego: float) -> float | None:
+  def update(self, allowed: bool, active: bool, target: float, hydra_accel: float) -> float | None:
     """The acceleration to ask the VCU for this frame, or None to leave the Hydra's own request alone.
     allowed: the Hydra's ACC is Active with a valid request, no emergency request, the driver is off the pedals.
-    active: sunnypilot controls the speed (CC.longActive), target: its acceleration, stopping: it wants to stop."""
+    active: sunnypilot controls the speed (CC.longActive), target: its acceleration."""
     P = CarControllerParams
     if not allowed:
       self.reset()
@@ -53,27 +50,11 @@ class Autospeed:
         return None
       self.accel = hydra_accel
 
-    if active and stopping and v_ego < P.AUTOSPEED_HANDOFF_SPEED:
-      if hydra_accel <= self.accel:
-        # the Hydra is stopping too, behind a lead: it finishes the stop and holds the car
-        self.reset()
-        return None
-      self.handed_off = True
-
-    target = min(max(target, P.ACCEL_MIN), P.ACCEL_MAX)
-    if self.handed_off:
-      if hydra_accel <= self.accel:
-        self.reset()
-        return None
-      goal = min(target, self.accel) if active else self.accel
-    elif active:
-      goal = target
-    else:
-      goal = hydra_accel
+    goal = min(max(target, P.ACCEL_MIN), P.ACCEL_MAX) if active else hydra_accel
     step = P.AUTOSPEED_JERK * DT_CTRL
     self.accel = min(max(goal, self.accel - step), self.accel + step)
 
-    if not active and not self.handed_off and abs(self.accel - hydra_accel) <= step:
+    if not active and abs(self.accel - hydra_accel) <= step:
       self.reset()
       return None
     return self.accel

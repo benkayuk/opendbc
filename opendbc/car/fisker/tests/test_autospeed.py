@@ -8,7 +8,7 @@ import unittest
 from opendbc.can import CANPacker
 from opendbc.car import Bus, structs
 from opendbc.car.fisker.autospeed import Autospeed, AutospeedState
-from opendbc.car.fisker.carcontroller import ACCEL_CANDIDATE_ADDR, LAT_CANDIDATE_BUS, CarController
+from opendbc.car.fisker.carcontroller import ACCEL_CANDIDATE_ADDR, GO_REQUEST_ADDR, LAT_CANDIDATE_BUS, CarController
 from opendbc.car.fisker.carstate import EMERGENCY_HOLD_FRAMES, CarState
 from opendbc.car.fisker.fiskercan import FiskerCAN, fisker_plain_checksum
 from opendbc.car.fisker.interface import CarInterface
@@ -29,8 +29,8 @@ class TestAutospeed(unittest.TestCase):
   def setUp(self):
     self.a = Autospeed()
 
-  def run_frames(self, n, allowed=True, active=True, target=-1.0, stopping=False, hydra=0.5, v_ego=50 * KPH):
-    return [self.a.update(allowed, active, target, stopping, hydra, v_ego) for _ in range(n)]
+  def run_frames(self, n, allowed=True, active=True, target=-1.0, hydra=0.5):
+    return [self.a.update(allowed, active, target, hydra) for _ in range(n)]
 
   def test_idle_until_active(self):
     assert self.run_frames(3, active=False) == [None] * 3
@@ -63,28 +63,12 @@ class TestAutospeed(unittest.TestCase):
     assert self.run_frames(1, allowed=False) == [None]
     assert self.a.state == AutospeedState.off
 
-  def test_stop_behind_a_lead_left_to_the_hydra(self):
+  def test_stops_and_holds_itself(self):
+    # a red light with nothing ahead: the Hydra still asks to go, Autospeed brings the car to a stop and holds it
     self.run_frames(300, target=-1.0, hydra=0.5)
-    assert self.run_frames(1, stopping=True, hydra=-1.2, v_ego=8 * KPH) == [None]
-    assert self.run_frames(5, stopping=True, hydra=-1.2, v_ego=5 * KPH) == [None] * 5
-
-  def test_brake_to_stop_handoff(self):
-    self.run_frames(300, target=-1.0, hydra=0.5)
-    out = self.run_frames(50, stopping=True, target=-1.0, hydra=0.5, v_ego=8 * KPH)
-    assert self.a.state == AutospeedState.brakeToStop
-    assert out[-1] == -1.0
-    out = self.run_frames(50, stopping=False, target=0.8, hydra=0.5, v_ego=1 * KPH)
-    assert out == [-1.0] * 50, "never goes back up by itself once handed off"
-    out = self.run_frames(50, active=False, hydra=0.5, v_ego=0.0)
-    assert out == [-1.0] * 50
-    assert self.run_frames(1, hydra=-1.5, v_ego=0.0) == [None], "the Hydra braking harder takes over"
-
-  def test_handoff_ends_on_pedal(self):
-    self.run_frames(300, target=-1.0)
-    self.run_frames(5, stopping=True, v_ego=8 * KPH)
-    assert self.a.state == AutospeedState.brakeToStop
-    assert self.run_frames(1, allowed=False) == [None]
-    assert self.a.state == AutospeedState.off
+    out = self.run_frames(300, target=P.AUTOSPEED_STOP_ACCEL, hydra=0.5)
+    self.assertAlmostEqual(out[-1], P.AUTOSPEED_STOP_ACCEL)
+    assert self.a.state == AutospeedState.active
 
 
 def make_car(autospeed=True):
@@ -106,6 +90,8 @@ class TestAutospeedToggle(unittest.TestCase):
     assert CP.openpilotLongitudinalControl == on
     assert bool(CP_SP.flags & FiskerFlagsSP.AUTOSPEED) == on
     assert bool(CP.safetyConfigs[0].safetyParam & FiskerSafetyFlags.AUTOSPEED) == on
+    if on:
+      self.assertAlmostEqual(CP.stopAccel, P.AUTOSPEED_STOP_ACCEL, places=5)
 
   def test_no_alpha_longitudinal(self):
     CP = CarInterface.get_params(CAR.FISKER_OCEAN, {0: {}, 1: {}, 2: {}}, [], alpha_long=True, is_release=False, docs=False)
@@ -166,13 +152,14 @@ class TestHydraParsing(unittest.TestCase):
 
 
 class TestAutospeedCandidates(unittest.TestCase):
-  def run_controller(self, autospeed=True, long_active=True, acc_state=3, gas=False, emergency=False):
+  def run_controller(self, autospeed=True, long_active=True, acc_state=3, gas=False, emergency=False, resume=False, brake=False,
+                     addr=ACCEL_CANDIDATE_ADDR):
     CP, CP_SP = make_car(autospeed)
     controller = CarController(DBC[CAR.FISKER_OCEAN], CP, CP_SP)
     controller.secoc_key_verified = True
     controller.secoc_key = bytes(16)
     CS = CarState(CP, CP_SP)
-    CS.out = structs.CarState(vEgo=50 * KPH, gasPressed=gas)
+    CS.out = structs.CarState(vEgo=50 * KPH, gasPressed=gas, brakePressed=brake)
     CS.out.cruiseState.enabled = True
     CS.acc_state = acc_state
     CS.hydra_emergency = emergency
@@ -181,8 +168,9 @@ class TestAutospeedCandidates(unittest.TestCase):
     h.accel, h.valid, h.full_ctr, h.alive, h.reset_flag = 0.5, True, 40, 7, 1
     CC = structs.CarControl(enabled=True, longActive=long_active)
     CC.actuators.accel = -1.0
+    CC.cruiseControl.resume = resume
     _, sends = controller.update(CC.as_reader(), structs.CarControlSP(), CS, 0)
-    return CS, [(data, bus) for addr, data, bus in sends if addr == ACCEL_CANDIDATE_ADDR]
+    return CS, [(data, bus) for a, data, bus in sends if a == addr]
 
   def test_candidates_around_the_hydra_counters(self):
     CS, cands = self.run_controller()
@@ -221,3 +209,17 @@ class TestAutospeedCandidates(unittest.TestCase):
 
 if __name__ == "__main__":
   unittest.main()
+
+
+class TestAutospeedGo(unittest.TestCase):
+  run_controller = TestAutospeedCandidates.run_controller
+
+  def test_resume_request_at_the_standstill_wait(self):
+    _, reqs = self.run_controller(acc_state=5, resume=True, addr=GO_REQUEST_ADDR)
+    assert reqs == [(b"\x01" + bytes(7), LAT_CANDIDATE_BUS)]
+
+  @parameterized("kw", [{"resume": False}, {"acc_state": 3}, {"long_active": False}, {"brake": True}, {"autospeed": False}])
+  def test_no_resume_request(self, kw):
+    args = {"acc_state": 5, "resume": True, **kw}
+    _, reqs = self.run_controller(addr=GO_REQUEST_ADDR, **args)
+    assert reqs == []

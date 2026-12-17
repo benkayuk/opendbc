@@ -13,7 +13,7 @@ from collections.abc import Callable
 from opendbc.car import structs
 from opendbc.car.can_definitions import CanRecvCallable, CanSendCallable
 from opendbc.car.chrysler.values import ChryslerFlags
-from opendbc.car.fisker.values import FiskerSafetyFlags
+from opendbc.car.fisker.values import CarControllerParams as FiskerCarControllerParams, FiskerSafetyFlags
 from opendbc.car.ford.values import FordFlags
 from opendbc.car.gm.values import GMFlags
 from opendbc.car.honda.values import HondaFlags
@@ -226,6 +226,7 @@ def _initialize_fisker(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params
     if int(params_dict.get("FiskerAutospeed", 0)) == 1:
       CP.openpilotLongitudinalControl = True
       CP.longitudinalActuatorDelay = 0.30
+      CP.stopAccel = FiskerCarControllerParams.AUTOSPEED_STOP_ACCEL   # hold like the car's ACC does, with 0x121 alone
       CP_SP.flags |= FiskerFlagsSP.AUTOSPEED.value
       CP.safetyConfigs[0].safetyParam |= FiskerSafetyFlags.AUTOSPEED.value
 

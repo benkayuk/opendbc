@@ -173,7 +173,7 @@ class CarStateSP:
   class AutospeedState(StrEnum):
     off = auto()          # the car's own ACC request goes to the car
     active = auto()       # sunnypilot's acceleration goes in place of the car's own ACC request (Fisker)
-    brakeToStop = auto()  # still slowing, the driver should brake to finish the stop
+    brakeToStop = auto()  # unused since Autospeed stops and holds the car itself
 
   @auto_dataclass
   class RouteTurn:

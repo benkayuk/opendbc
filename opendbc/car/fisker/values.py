@@ -117,7 +117,7 @@ class CarControllerParams:
   # and fisker_autospeed_modify in safety/modes/fisker.h, which takes ours within ACCEL_MIN..ACCEL_MAX and at most
   # 0.1 m/s² from the last request per frame.
   AUTOSPEED_JERK = 5.0                    # m/s³ handing over between the ACC's request and sunnypilot's, both ways
-  AUTOSPEED_HANDOFF_SPEED = 12 / 3.6      # m/s: stopping below it, the driver brakes to finish the stop
+  AUTOSPEED_STOP_ACCEL = -0.4            # m/s² held at a standstill (the ACC holds with about -0.3; route 00000028 seg 8)
 
 
 class FiskerSafetyFlags(IntFlag):
