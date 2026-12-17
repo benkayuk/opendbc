@@ -220,11 +220,14 @@ def _initialize_fisker(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params
       CP_SP.flags |= FiskerFlagsSP.VCU_BASIC_CRUISE.value
       CP_SP.safetyParam |= FiskerSafetyFlagsSP.VCU_BASIC_CRUISE
 
-    # FiskerStopAssist: default '0' (off). With the car's own ACC driving, slow for a stop sunnypilot's model
-    # predicts by lowering the ACC's request; panda only accepts that with the flag in the main safety param.
-    if int(params_dict.get("FiskerStopAssist", 0)) == 1 and not CP.openpilotLongitudinalControl:
-      CP_SP.flags |= FiskerFlagsSP.STOP_ASSIST.value
-      CP.safetyConfigs[0].safetyParam |= FiskerSafetyFlags.STOP_ASSIST.value
+    # FiskerAutospeed: default '0' (off, the car's own ACC controls the speed). On, sunnypilot does the longitudinal
+    # control (openpilot 1.0's Autospeed) with the car's ACC running underneath: its 0x121 request is swapped for
+    # sunnypilot's (car/fisker/autospeed.py), which panda only accepts with the flag in the main safety param.
+    if int(params_dict.get("FiskerAutospeed", 0)) == 1:
+      CP.openpilotLongitudinalControl = True
+      CP.longitudinalActuatorDelay = 0.30
+      CP_SP.flags |= FiskerFlagsSP.AUTOSPEED.value
+      CP.safetyConfigs[0].safetyParam |= FiskerSafetyFlags.AUTOSPEED.value
 
     # The head unit's map metadata (ICC_0x362), which the ADAS reads the unit of speed-limit
     # signs from, is blank on UK cars (km/h, no country), so 30 mph signs set ACC to 30 km/h.

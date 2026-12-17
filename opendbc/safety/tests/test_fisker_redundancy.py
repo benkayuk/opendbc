@@ -12,7 +12,7 @@ FISKER_TEST_MODULES = [
   "opendbc.safety.tests.test_fisker_mfs",
   "opendbc.safety.tests.test_fisker_roll_resume",
   "opendbc.safety.tests.test_fisker_secoc_candidate",
-  "opendbc.safety.tests.test_fisker_stop_assist",
+  "opendbc.safety.tests.test_fisker_autospeed",
 ]
 
 

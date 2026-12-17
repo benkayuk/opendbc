@@ -181,7 +181,7 @@ EPS_0x1C2_SIGNALS = (
 
 
 class Secoc121Counter:
-  """The Hydra's own ADAS_0x121 (ACC accel request) for stop assist: its request, and the counters the carcontroller
+  """The Hydra's own ADAS_0x121 (ACC accel request) for Autospeed: its request, and the counters the carcontroller
   stamps its candidates for. The full SecOC counter is rebuilt like 0x1D0's in CarState.update: wire wraps
   counted within a window, which restarts when the frame's own reset flag changes."""
   STALE_FRAMES = 5  # carstate updates without a frame (50 ms) before the request no longer counts
@@ -219,16 +219,22 @@ class Secoc121Counter:
     self.valid = self._vld and self._missing < self.STALE_FRAMES
 
 
+EMERGENCY_HOLD_FRAMES = 100   # carstate updates (1 s) the Hydra's own 0x121 keeps after an emergency request
+
+
 class CarState(CarStateBase):
   def __init__(self, CP, CP_SP):
     super().__init__(CP, CP_SP)
     # FiskerBasicCruise: the VCU's basic cruise also counts (cars without ACC coded)
     self.vcu_basic_cruise = bool(CP_SP.flags & FiskerFlagsSP.VCU_BASIC_CRUISE)
-    # FiskerStopAssist: the Hydra's 0x121 is parsed for stop_assist.py, which the carcontroller runs and reports here
-    self.stop_assist = bool(CP_SP.flags & FiskerFlagsSP.STOP_ASSIST)
+    # FiskerAutospeed: the Hydra's 0x121 and 0x118 are parsed for autospeed.py, which the carcontroller runs and
+    # reports here
+    self.autospeed = bool(CP_SP.flags & FiskerFlagsSP.AUTOSPEED)
     self.hydra_121 = Secoc121Counter()
+    self.hydra_emergency = False   # an AEB, pre-fill, brake-jerk or brake-assist request on 0x118 in the last second
+    self._emergency_frames = 0
     self.acc_state = 0
-    self.stop_assist_state = structs.CarStateSP.StopAssistState.off
+    self.autospeed_state = structs.CarStateSP.AutospeedState.off
     # The gateway mirrors the body/HMI signals (gear, pedal, doors, seatbelt,
     # blinkers, MFSS buttons) onto ADASBUS, so the port reads everything from
     # a single bus (Bus.pt = ADASBUS). No IBUS1 tap is required.
@@ -671,8 +677,15 @@ class CarState(CarStateBase):
     ret.cruiseState.speedCluster = ret.cruiseState.speed
     self.acc_state = cc_state
     self.steady_frames = self.steady_frames + 1 if self.driving_steadily(ret, int(adas313["ADAS_FACM_Sts"])) else 0
-    if self.stop_assist:
+    if self.autospeed:
       self.hydra_121.update(get_new_frames(cp_cam, "ADAS_0x121"))
+      # the same requests panda hands the car its own 0x121 back on (fisker_track_emergency)
+      for f in get_new_frames(cp_cam, "ADAS_0x118"):
+        if (int(f["ADAS_HBAReq"]) != 0 or int(f["ADAS_JerkReq"]) == 1 or int(f["ADAS_BrkPrefillReq"]) == 1 or
+            int(f["ADAS_AEB_ActvTyp"]) != 0):
+          self._emergency_frames = EMERGENCY_HOLD_FRAMES
+      self.hydra_emergency = self._emergency_frames > 0
+      self._emergency_frames = max(self._emergency_frames - 1, 0)
 
     # ---- Buttons (MFSS) ----
     # Edge-detect per signal with a signal-specific "is pressed" predicate so that e.g.
@@ -809,7 +822,7 @@ class CarState(CarStateBase):
                            get_new_frames(cp_pt, "ICC_0x361"))
     ret_sp.routeTurn = self.route_turn.next_turn()
     ret_sp.steeringYielded = self.steering_yielded
-    ret_sp.stopAssist = self.stop_assist_state
+    ret_sp.autospeed = self.autospeed_state
 
     # ---- SecOC sync (GW_Syn_All 0x20) ----
     # Trip counter = 2 bytes BE, Reset counter = 3 bytes BE, MAC = 3 bytes.
@@ -882,10 +895,11 @@ class CarState(CarStateBase):
       ("ADAS_0x1C0", 100),  # ADAS_1C0_AliveCounter
       ("ADAS_0x1D0", 100),  # ADAS_1D0_AliveCounter + ADAS_1D0_SSecOC_Fresh_Byte0
     ]
-    if CP_SP.flags & FiskerFlagsSP.STOP_ASSIST:
-      # The Hydra's accel request + counters for stop assist. No rate check: a missing 0x121 only pauses stop
-      # assist (Secoc121Counter.valid), it mustn't be a CAN error.
+    if CP_SP.flags & FiskerFlagsSP.AUTOSPEED:
+      # The Hydra's accel request + counters, and its AEB requests, for Autospeed. No rate check: a missing 0x121
+      # only pauses Autospeed (Secoc121Counter.valid), it mustn't be a CAN error.
       cam_msgs.append(("ADAS_0x121", float('nan')))
+      cam_msgs.append(("ADAS_0x118", float('nan')))
     return {
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_msgs, CANBUS.pt),
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], cam_msgs, CANBUS.cam),

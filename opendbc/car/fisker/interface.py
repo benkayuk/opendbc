@@ -44,15 +44,10 @@ class CarInterface(CarInterfaceBase):
     ret.secOcRequired = True
     ret.safetyConfigs[0].safetyParam |= FiskerSafetyFlags.SECOC.value
 
-    ret.alphaLongitudinalAvailable = True
-    if alpha_long:
-      ret.openpilotLongitudinalControl = True
-      ret.safetyConfigs[0].safetyParam |= FiskerSafetyFlags.LONG_CONTROL.value
-      ret.longitudinalActuatorDelay = 0.30
-      # vEgoStopping / vEgoStarting were moved to the CarParams deprecated group in
-      # this openpilot release — they no longer gate the stop/start state machine, so
-      # we don't set them here. Longitudinal stop/start defaults for the Ocean can be
-      # tuned via stopAccel / startAccel later once we have on-vehicle logs.
+    # No alpha longitudinal: the old one sent its own 0x117/0x118/0x121 next to the car's ACC module and faulted the
+    # car. sunnypilot's longitudinal control is the FiskerAutospeed toggle instead (opendbc/sunnypilot/car/interfaces.py,
+    # autospeed.py), with the car's ACC left running underneath.
+    ret.alphaLongitudinalAvailable = False
 
     ret.minSteerSpeed = 0.0
 
@@ -62,10 +57,9 @@ class CarInterface(CarInterfaceBase):
     ret.radarUnavailable = RADAR_HEADER not in fingerprint[CANBUS.radar]
     ret.radarDelay = 0.08   # measured -> published: radar MeasTime vs the cycle's last frame, median ~80 ms on bus 1
 
-    # Lateral-only by default: openpilotLongitudinalControl stays False unless alpha_long
-    # is enabled, and the fisker panda safety mode without the LONG flag has no accel
-    # (0x121) in its TX allow-list, so the firmware physically blocks longitudinal — only
-    # steering (0x1D0) can go out. Engagement is additionally gated by secOcRequired +
-    # GW-sync key verification in the carcontroller (wrong/absent key => no steering).
+    # Lateral-only by default: the car's own ACC controls the speed unless FiskerAutospeed is on, and the fisker
+    # panda safety mode without the Autospeed flag doesn't accept 0x121 candidates, so only steering goes out.
+    # Engagement is additionally gated by secOcRequired + GW-sync key verification in the carcontroller
+    # (wrong/absent key => no steering).
     ret.dashcamOnly = False
     return ret

@@ -329,7 +329,6 @@ class TestFiskerHooks(unittest.TestCase):
 
   ANGLE_ZERO = 12480
   ACCEL_INACTIVE = 32773
-  ACCEL_MAX = 36870
   LAT_RELAY_TIMEOUT_US = 60_000
 
   def setUp(self):
@@ -414,34 +413,32 @@ class TestFiskerHooks(unittest.TestCase):
     self.safety.set_timer(1_000_000 + self.LAT_RELAY_TIMEOUT_US)
     self.assertEqual(self.safety.safety_fwd_hook(2, 0x1C0), 0)
 
-  def test_accel(self):
-    self.safety.set_controls_allowed(True)
-    self.assertFalse(self._tx(0x121, self._u16_msg(self.ACCEL_INACTIVE)))  # only in the TX list with long
-    self._init(1)
-    self.safety.set_controls_allowed(True)
-    self.assertTrue(self._tx(0x121, self._u16_msg(self.ACCEL_INACTIVE)))
-    self.assertTrue(self._tx(0x121, self._u16_msg(self.ACCEL_MAX)))
-    self.assertFalse(self._tx(0x121, self._u16_msg(self.ACCEL_MAX + 1)))
-    self.safety.set_controls_allowed(False)
-    self.assertTrue(self._tx(0x121, self._u16_msg(self.ACCEL_INACTIVE)))
-    self.assertFalse(self._tx(0x121, self._u16_msg(self.ACCEL_MAX)))
+  def test_no_direct_accel(self):
+    # the old alpha longitudinal's own 0x121 is gone: never in a TX list, whatever the param (bit 0 was its flag,
+    # bit 2 is Autospeed, whose 0x121 only goes in place of the car's own frame; see test_fisker_autospeed)
+    for param in (0, 1, 4, 5):
+      self._init(param)
+      self.safety.set_controls_allowed(True)
+      with self.subTest(param=param):
+        self.assertFalse(self._tx(0x121, self._u16_msg(self.ACCEL_INACTIVE)))
 
   def test_injected_frames_kept_off_adas_bus(self):
-    for long in (0, 1):
-      self._init(long)
+    for param in (0, 1, 4):
+      self._init(param)
       for addr in (0x1D0, 0x1C0, 0x121, 0x117, 0x118):
-        with self.subTest(long=long, addr=hex(addr)):
-          blocked = addr in (0x1D0, 0x1C0) or bool(long)
+        with self.subTest(param=param, addr=hex(addr)):
+          blocked = addr in (0x1D0, 0x1C0)
           self.assertEqual(self.safety.safety_fwd_hook(0, addr), -1 if blocked else 2)
 
-  def test_oem_accel_blocked_only_when_long_engaged(self):
-    for long in (0, 1):
+  def test_oem_long_frames_always_forwarded(self):
+    # the car's own ACC module keeps sending its 0x121/0x117/0x118 to the car
+    for param in (0, 1, 4):
       for allowed in (False, True):
-        with self.subTest(long=long, allowed=allowed):
-          self._init(long)
-          self.safety.set_controls_allowed(allowed)
-          self.assertEqual(self.safety.safety_fwd_hook(2, 0x121), -1 if (long and allowed) else 0)
-
+        self._init(param)
+        self.safety.set_controls_allowed(allowed)
+        for addr in (0x121, 0x117, 0x118):
+          with self.subTest(param=param, allowed=allowed, addr=hex(addr)):
+            self.assertEqual(self.safety.safety_fwd_hook(2, addr), 0)
 
 if __name__ == "__main__":
   unittest.main()
