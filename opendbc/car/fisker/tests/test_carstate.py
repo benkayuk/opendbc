@@ -32,11 +32,13 @@ ACC_STATES = {
 }
 
 
-def make_carstate(vcu_basic_cruise: bool = False):
+def make_carstate(vcu_basic_cruise: bool = False, autospeed: bool = False):
   CP = CarInterface.get_non_essential_params(CAR.FISKER_OCEAN)
   CP_SP = CarInterface.get_non_essential_params_sp(CP, CAR.FISKER_OCEAN)
   if vcu_basic_cruise:
     CP_SP.flags |= FiskerFlagsSP.VCU_BASIC_CRUISE.value
+  if autospeed:
+    CP_SP.flags |= FiskerFlagsSP.AUTOSPEED.value
   CS = CarState(CP, CP_SP)
   return CS, CS.get_can_parsers(CP, CP_SP), CANPacker(DBC[CAR.FISKER_OCEAN][Bus.pt])
 
@@ -191,6 +193,26 @@ class TestCarstate(unittest.TestCase):
 
     lkas = structs.CarState.ButtonEvent.Type.lkas
     assert events == ([(lkas, True), (lkas, False)] if fires else [])
+
+  @parameterized("autospeed,seq,expected", [
+    (True, (0, 1, 1, 0), ["gap"]),
+    (True, (0, 1, 2, 2, 0), ["lkas"]),
+    (False, (0, 1, 1, 0), []),
+  ])
+  def test_south_short_press_is_following_distance_with_autospeed(self, autospeed, seq, expected):
+    # with Autospeed the car's ACC gap does nothing, so a short press of South is sunnypilot's following distance;
+    # the long press stays the MADS toggle
+    CS, parsers, packer = make_carstate(autospeed=autospeed)
+    events = []
+    for v in seq:
+      msg = packer.make_can_msg("MFS_0x514", CANBUS.pt, {"MFS_RiBtnSouth": v})
+      for cp in parsers.values():
+        cp.update([(0, [msg])])
+      ret, _ = CS.update(parsers)
+      events += [(e.type, e.pressed) for e in ret.buttonEvents]
+    T = structs.CarState.ButtonEvent.Type
+    want = {"gap": [(T.gapAdjustCruise, True), (T.gapAdjustCruise, False)], "lkas": [(T.lkas, True), (T.lkas, False)]}
+    assert events == [e for name in expected for e in want[name]]
 
   @parameterized("acc_state,expected", [(2, "mainCruise"), (3, "lkas")])
   def test_east_while_engaged_toggles_steering(self, acc_state, expected):

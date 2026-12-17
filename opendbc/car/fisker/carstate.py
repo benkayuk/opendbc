@@ -342,6 +342,8 @@ class CarState(CarStateBase):
 
     # Button state edge detection
     self._prev_button_state = {sig: 0 for sig in BUTTON_SIGNAL_TO_TYPE}
+    self._south_prev = 0
+    self._south_short = False  # the current South press hasn't turned long
 
     # The next turn on the head unit's guided route (adasis.py)
     self.route_turn = RouteTurnTracker()
@@ -736,6 +738,20 @@ class CarState(CarStateBase):
           self._east_toggle = False
           self._east_slow = False
       self._prev_button_state[sig] = cur
+
+    # Autospeed: a short press of South is sunnypilot's following distance (personality), reported once the press
+    # ends without turning long. The panda then keeps it from the car's ACC gap (fisker_hold_south).
+    if self.autospeed:
+      south = int(mfs["MFS_RiBtnSouth"])
+      if south == 1 and self._south_prev == 0:
+        self._south_short = True
+      elif south not in (0, 1):
+        self._south_short = False
+      elif south == 0 and self._south_prev != 0 and self._south_short:
+        self._south_short = False
+        button_events += [structs.CarState.ButtonEvent(pressed=True, type=ButtonType.gapAdjustCruise),
+                          structs.CarState.ButtonEvent(pressed=False, type=ButtonType.gapAdjustCruise)]
+      self._south_prev = south
     ret.buttonEvents = button_events
 
     # Right roller press: the car resumes ACC at its last set speed, or the panda cancels it (fisker_roll_resume). Like

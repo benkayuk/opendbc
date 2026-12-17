@@ -539,7 +539,8 @@ static bool fisker_east_to_cancel(CANPacket_t *to_send) {
 // MADS toggle, but it starts as a short press, so it changed the gap as well. The ADAS now
 // sees South only once the press has ended without turning long: the same number of
 // Pressed frames, replayed right after release. A long press never reaches the ADAS. The
-// gap still changes on a short press, just after release instead of during it.
+// gap still changes on a short press, just after release instead of during it. With Autospeed the short
+// press is sunnypilot's following distance instead (carstate), and never reaches the ADAS either.
 #define FISKER_SOUTH_MAX_FRAMES  10U   // replay cap (0x514 is 20 Hz; a tap is 1-3 frames)
 
 static bool fisker_hold_south(CANPacket_t *to_send) {
@@ -557,7 +558,7 @@ static bool fisker_hold_south(CANPacket_t *to_send) {
     to_send->data[4] &= 0xFCU;
     modified = true;
   } else {
-    if (!FK.south_long && (FK.south_held > 0U)) {
+    if (!FK.south_long && (FK.south_held > 0U) && !FK.autospeed) {
       FK.south_replay = FK.south_held;
     }
     FK.south_held = 0U;
