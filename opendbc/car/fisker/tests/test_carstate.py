@@ -214,6 +214,16 @@ class TestCarstate(unittest.TestCase):
     want = {"gap": [(T.gapAdjustCruise, True), (T.gapAdjustCruise, False)], "lkas": [(T.lkas, True), (T.lkas, False)]}
     assert events == [e for name in expected for e in want[name]]
 
+  @parameterized("autospeed,acc_state,standstill", [(False, 5, True), (True, 5, False), (True, 6, True), (False, 3, False)])
+  def test_standstill_wait_with_autospeed(self, autospeed, acc_state, standstill):
+    # Autospeed moves off from the ADAS's standstill wait itself, so sunnypilot mustn't wait for a resume there
+    CS, parsers, packer = make_carstate(autospeed=autospeed)
+    msg = packer.make_can_msg("ADAS_0x313", CANBUS.cam, {"ADAS_Sts_ACC_ICC": acc_state})
+    for cp in parsers.values():
+      cp.update([(0, [msg])])
+    ret, _ = CS.update(parsers)
+    assert ret.cruiseState.standstill == standstill
+
   @parameterized("acc_state,expected", [(2, "mainCruise"), (3, "lkas")])
   def test_east_while_engaged_toggles_steering(self, acc_state, expected):
     # East engages ACC + steering from Standby. Pressed while ACC is engaged it is the MADS button: it adds

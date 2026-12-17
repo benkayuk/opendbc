@@ -8,7 +8,7 @@ import unittest
 from opendbc.can import CANPacker
 from opendbc.car import Bus, structs
 from opendbc.car.fisker.autospeed import Autospeed, AutospeedState
-from opendbc.car.fisker.carcontroller import ACCEL_CANDIDATE_ADDR, GO_REQUEST_ADDR, LAT_CANDIDATE_BUS, CarController
+from opendbc.car.fisker.carcontroller import ACCEL_CANDIDATE_ADDR, LAT_CANDIDATE_BUS, CarController
 from opendbc.car.fisker.carstate import EMERGENCY_HOLD_FRAMES, CarState
 from opendbc.car.fisker.fiskercan import FiskerCAN, fisker_plain_checksum
 from opendbc.car.fisker.interface import CarInterface
@@ -152,8 +152,7 @@ class TestHydraParsing(unittest.TestCase):
 
 
 class TestAutospeedCandidates(unittest.TestCase):
-  def run_controller(self, autospeed=True, long_active=True, acc_state=3, gas=False, emergency=False, resume=False, brake=False,
-                     addr=ACCEL_CANDIDATE_ADDR):
+  def run_controller(self, autospeed=True, long_active=True, acc_state=3, gas=False, emergency=False, brake=False):
     CP, CP_SP = make_car(autospeed)
     controller = CarController(DBC[CAR.FISKER_OCEAN], CP, CP_SP)
     controller.secoc_key_verified = True
@@ -168,9 +167,8 @@ class TestAutospeedCandidates(unittest.TestCase):
     h.accel, h.valid, h.full_ctr, h.alive, h.reset_flag = 0.5, True, 40, 7, 1
     CC = structs.CarControl(enabled=True, longActive=long_active)
     CC.actuators.accel = -1.0
-    CC.cruiseControl.resume = resume
     _, sends = controller.update(CC.as_reader(), structs.CarControlSP(), CS, 0)
-    return CS, [(data, bus) for a, data, bus in sends if a == addr]
+    return CS, [(data, bus) for a, data, bus in sends if a == ACCEL_CANDIDATE_ADDR]
 
   def test_candidates_around_the_hydra_counters(self):
     CS, cands = self.run_controller()
@@ -187,6 +185,10 @@ class TestAutospeedCandidates(unittest.TestCase):
   def test_no_candidates(self, kw):
     CS, cands = self.run_controller(**kw)
     assert cands == []
+
+  def test_candidates_in_the_standstill_wait(self):
+    CS, cands = self.run_controller(acc_state=5)
+    assert len(cands) == 11 and CS.autospeed_state == AutospeedState.active
 
   def test_no_own_long_messages(self):
     CP, CP_SP = make_car()
@@ -209,17 +211,3 @@ class TestAutospeedCandidates(unittest.TestCase):
 
 if __name__ == "__main__":
   unittest.main()
-
-
-class TestAutospeedGo(unittest.TestCase):
-  run_controller = TestAutospeedCandidates.run_controller
-
-  def test_resume_request_at_the_standstill_wait(self):
-    _, reqs = self.run_controller(acc_state=5, resume=True, addr=GO_REQUEST_ADDR)
-    assert reqs == [(b"\x01" + bytes(7), LAT_CANDIDATE_BUS)]
-
-  @parameterized("kw", [{"resume": False}, {"acc_state": 3}, {"long_active": False}, {"brake": True}, {"autospeed": False}])
-  def test_no_resume_request(self, kw):
-    args = {"acc_state": 5, "resume": True, **kw}
-    _, reqs = self.run_controller(addr=GO_REQUEST_ADDR, **args)
-    assert reqs == []

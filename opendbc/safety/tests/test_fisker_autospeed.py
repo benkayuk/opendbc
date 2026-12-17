@@ -196,11 +196,20 @@ class TestFiskerAutospeed(unittest.TestCase):
     self.assertTrue(self._step(1.0, 0.95)[2])
 
   def test_only_while_acc_active(self):
-    for state in (0, 2, 4, 5, 6, 9, 11):
+    for state in (0, 2, 4, 6, 9, 11):
       with self.subTest(state=state):
         self._init(AUTOSPEED, acc_state=state)
         self._step(0.5, None)
         self.assertFalse(self._step(0.5, 0.45)[2])
+
+  def test_moves_off_from_the_standstill_wait(self):
+    # ACC_ICC 5: the ADAS holds the car and waits for the driver; Autospeed holds and moves off itself
+    self._init(AUTOSPEED, acc_state=5)
+    self._ramp_to(-0.3, -0.4)
+    self._ramp_to(-0.3, 0.8)
+    emit, got, ours = self._step(-0.3, 0.8)
+    self.assertTrue(emit and ours)
+    self.assertEqual(got, 0.8)
 
   def test_not_without_controls_allowed(self):
     self._step(0.5, None)

@@ -674,7 +674,8 @@ class CarState(CarStateBase):
 
     ret.cruiseState.enabled = adas_enabled or vcu_enabled
     ret.cruiseState.available = adas_available or vcu_available
-    ret.cruiseState.standstill = cc_state in (5, 6, 11)
+    # With Autospeed, sunnypilot moves off from the ADAS's standstill wait (5) itself (autospeed.py)
+    ret.cruiseState.standstill = cc_state in ((6, 11) if self.autospeed else (5, 6, 11))
     ret.cruiseState.speed = vcu_cc_speed if use_vcu else cc_speed
     ret.cruiseState.speedCluster = ret.cruiseState.speed
     self.acc_state = cc_state

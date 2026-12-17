@@ -71,7 +71,6 @@ LAT_CANDIDATE_ADDR = 0x5D0   # carries an 0x1D0 payload; panda-internal (never o
 LAT_CANDIDATE_BUS = 1        # addressed to the MRR link; panda rejects it after buffering
 # Autospeed: the same scheme for the Hydra's 0x121, to put sunnypilot's acceleration in its place (autospeed.py)
 ACCEL_CANDIDATE_ADDR = 0x521
-GO_REQUEST_ADDR = 0x614      # Autospeed resume request to the panda (fisker_autospeed_go), on LAT_CANDIDATE_BUS
 ACC_STANDSTILL = 5           # ADAS_Sts_ACC_ICC: holding at a standstill, waiting for the driver to resume
 ACC_ACTIVE = 3               # ADAS_Sts_ACC_ICC Active (not Override, not standstill)
 # The window has to cover the whole round trip: OEM frame -> panda -> pandad -> card ->
@@ -407,13 +406,10 @@ class CarController(CarControllerBase):
     hydra = CS.hydra_121
     # The car's ACC stays on when sunnypilot can't engage or disengages for a fault (this port never cancels it):
     # then CC.longActive is False and the request goes back to the Hydra's own.
-    allowed = (secoc_ok and CS.out.cruiseState.enabled and CS.acc_state == ACC_ACTIVE and hydra.valid and
+    allowed = (secoc_ok and CS.out.cruiseState.enabled and CS.acc_state in (ACC_ACTIVE, ACC_STANDSTILL) and hydra.valid and
                not CS.hydra_emergency and not CS.out.gasPressed and not CS.out.brakePressed)
     accel = self.autospeed.update(allowed, CC.longActive, float(CC.actuators.accel), hydra.accel)
     CS.autospeed_state = self.autospeed.state
-    # ACC waiting at a standstill: sunnypilot asks to move off (CC.cruiseControl.resume), panda presses resume
-    if CC.cruiseControl.resume and CC.longActive and CS.acc_state == ACC_STANDSTILL and not CS.out.brakePressed:
-      can_sends.append((GO_REQUEST_ADDR, b"\x01" + bytes(7), LAT_CANDIDATE_BUS))
     if accel is None:
       return
     accel_base = self.fcan.create_accel_command(accel, True, 0)

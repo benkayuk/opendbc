@@ -71,10 +71,6 @@ typedef struct {
   uint8_t meta_side;
   uint16_t meta_country;  // ISO 3166-1 numeric; 0 = pass through
   uint8_t dash_unit;  // ICC_DispVehSpdUnit 0=KMH 1=MPH, until seen unknown
-  bool go_req_seen;
-  uint32_t go_req_last;  // last Autospeed resume request (0x614 on bus 1)
-  uint8_t go_press;  // 0x514 frames left with our resume press
-  uint8_t go_wait;  // 0x514 frames before another
 } FiskerState;
 
 static FiskerState fisker_states[2];
@@ -91,7 +87,6 @@ static FiskerState fisker_states[2];
 //   TX  0x52A  ICC settings spoof         bus 2 (to ADAS); plain E2E — see below
 //   TX  0x5D0  0x1D0 candidates           bus 1, buffered for fisker_fwd_modify, never sent
 //   TX  0x521  0x121 candidates           bus 1, Autospeed only (see below), never sent
-//   TX  0x614  Autospeed resume request   bus 1, Autospeed only (see below), never sent
 //   RX  0x115  wheel speeds -> safety.vehicle_moving
 //   RX  0x318  vehicle speed + brake pedal
 //   RX  0x1C2  EPS steering angle
@@ -288,7 +283,9 @@ static void fisker_update_cruise(void) {
 // window of fully-stamped 0x121 payloads as 0x521 on bus 1 (buffered, never sent), and fisker_fwd_modify
 // swaps the one matching the Hydra's counters in for the Hydra's own frame on its way to the VCU, only when
 // ALL of these hold:
-//  * ACC Active (ADAS_Sts_ACC_ICC 3: not Override, not a standstill state) and controls allowed
+//  * ACC Active (ADAS_Sts_ACC_ICC 3, not Override) or in its standstill wait (5), and controls allowed. In the
+//    wait the ADAS holds the car and needs the driver to move off, but still reports longitudinal control
+//    active to the VCU (ADAS_LgtCtrl_Sts 3; route 00000028 seg 8), so Autospeed moves off itself
 //  * both frames ADAS_LgtCtrl_AccelVld Valid
 //  * the Hydra has not asked for AEB, brake pre-fill, a brake jerk or HBA on 0x118 in the last second:
 //    in an emergency the car's own request always goes through
@@ -301,6 +298,7 @@ static void fisker_update_cruise(void) {
 #define FISKER_ACCEL_RESUME_US       250000U
 #define FISKER_EMERGENCY_HOLD_US     1000000U
 #define FISKER_ACC_STATE_ACTIVE      3
+#define FISKER_ACC_STATE_STANDSTILL  5   // the ADAS's standstill wait (~5 s after stopping): it holds, and won't move off itself
 
 static int fisker_get_accel(const uint8_t *data) {
   return (data[2] << 8) | data[3];          // ADAS_LgtCtrl_AccelReq 23|16
@@ -334,7 +332,8 @@ static void fisker_autospeed_modify(CANPacket_t *to_send) {
   uint32_t now = safety_ts;
   int emitted = fisker_get_accel(to_send->data);
   bool armed = safety_get_ts_elapsed(now, FK.accel_cand_last_rx) < FISKER_CAND_ARM_US;
-  if (armed && safety.controls_allowed && (FK.adas_cc_state == FISKER_ACC_STATE_ACTIVE) &&
+  bool acc_on = (FK.adas_cc_state == FISKER_ACC_STATE_ACTIVE) || (FK.adas_cc_state == FISKER_ACC_STATE_STANDSTILL);
+  if (armed && safety.controls_allowed && acc_on &&
       fisker_accel_valid(to_send->data) && !fisker_emergency_active()) {
     const FiskerCandidate *c = fisker_cand_find(FK.accel_cand, to_send);
     if ((c != NULL) && c->ok) {
@@ -722,55 +721,10 @@ static bool fisker_roll_resume(CANPacket_t *to_send) {
   return modified;
 }
 
-// ---- Autospeed: moving off from the ACC's standstill wait (0x514, bus 0 -> ADAS) ----------------
-// After ~5 s at a standstill the ADAS goes from Active (3) to its standstill wait (5) and needs the
-// driver to resume (route 00000028 seg 8). With Autospeed on, while sunnypilot wants to move off it
-// sends a resume request (0x614 on bus 1) every frame, and the panda presses the right roller for
-// FISKER_GO_PRESS_FRAMES, then waits FISKER_GO_WAIT_FRAMES before another, for as long as ACC is
-// still waiting at a standstill, controls are allowed, the brake is off, the request is fresh and the
-// driver touches no right-side control. Added after the driver's own buttons are handled, so a
-// press of ours is never turned into a cancel.
-#define FISKER_GO_REQUEST_ADDR    0x614U
-#define FISKER_GO_REQUEST_US      100000U
-#define FISKER_GO_PRESS_FRAMES    2U     // 0x514 is 20 Hz: 100 ms
-#define FISKER_GO_WAIT_FRAMES     20U    // 1 s
-#define FISKER_ACC_STATE_STANDSTILL  5
-
-static bool fisker_autospeed_go(CANPacket_t *to_send) {
-  bool driver = (((to_send->data[3] >> 5) & 0x03U) != 0U) ||      // MFS_RiBtnNorth 30|2
-                ((to_send->data[4] & 0x3FU) != 0U) ||              // RiBtnSouth/West/East
-                (to_send->data[5] != 0U);                          // RiRollUp/RiRollDwn/RiRollPress
-  bool wanted = FK.autospeed && FK.go_req_seen && safety.controls_allowed && !safety.brake_pressed && !driver &&
-                (FK.adas_cc_state == FISKER_ACC_STATE_STANDSTILL) &&
-                (safety_get_ts_elapsed(safety_ts, FK.go_req_last) < FISKER_GO_REQUEST_US);
-  bool modified = false;
-  if (!wanted) {
-    FK.go_press = 0U;
-    if (FK.go_wait > 0U) {
-      FK.go_wait--;
-    }
-  } else if (FK.go_press > 0U) {
-    FK.go_press--;
-    to_send->data[5] = (uint8_t)((to_send->data[5] & 0x3FU) | 0x40U);   // MFS_RiRollPress 47|2 = 1 (Pressed)
-    modified = true;
-    if (FK.go_press == 0U) {
-      FK.go_wait = FISKER_GO_WAIT_FRAMES;
-    }
-  } else if (FK.go_wait == 0U) {
-    FK.go_press = FISKER_GO_PRESS_FRAMES - 1U;
-    to_send->data[5] = (uint8_t)((to_send->data[5] & 0x3FU) | 0x40U);
-    modified = true;
-  } else {
-    FK.go_wait--;
-  }
-  return modified;
-}
-
 static void fisker_fixup_mfs(CANPacket_t *to_send) {
   bool modified = fisker_roll_resume(to_send);
   modified = fisker_east_to_cancel(to_send) || modified;
   modified = fisker_hold_south(to_send) || modified;
-  modified = fisker_autospeed_go(to_send) || modified;
   if (modified) {
     to_send->data[0] = fisker_crc8_j1850(FISKER_0x514_DATA_ID, &to_send->data[1], 7);
   }
@@ -988,14 +942,6 @@ static bool fisker_tx_hook(const CANPacket_t *msg) {
     tx = false;
   }
 
-  // Autospeed resume request (0x614 on bus 1, only in the TX list with the Autospeed flag): rejected,
-  // fisker_autospeed_go turns it into a roller press while ACC waits at a standstill.
-  if ((msg->addr == FISKER_GO_REQUEST_ADDR) && (msg->bus == 1U)) {
-    FK.go_req_last = safety_ts;
-    FK.go_req_seen = true;
-    tx = false;
-  }
-
   // ICC settings spoof (0x52A, bus 2): record the TX timestamp so the fwd_hook knows
   // whether the ICC's own 0x52A should still be blocked bus 0 -> bus 2.
   if ((msg->addr == 0x52AU) && (msg->bus == 2U)) {
@@ -1094,7 +1040,6 @@ static safety_config fisker_init(uint16_t param) {
     {0x1D0, 0, 8, .check_relay = true, .disable_static_blocking = true},    // steering angle (fwd path; see fisker_fwd_modify)
     {0x5D0, 1, 8, .check_relay = false},                                    // 0x1D0 candidate pool (buffered, then rejected: never sent on bus 1)
     {0x521, 1, 8, .check_relay = false},                                    // 0x121 candidate pool (Autospeed; same)
-    {0x614, 1, 8, .check_relay = false},                                    // Autospeed resume request (rejected; see fisker_autospeed_go)
     {0x1C0, 0, 8, .check_relay = true, .disable_static_blocking = true},    // lateral activation
     {0x52A, 2, 8, .check_relay = false},                                    // ICC settings spoof (bus 2)
     {0x35B, 2, 8, .check_relay = false},                                    // ICC SVS/BSD/APA settings (bus 2)
@@ -1168,10 +1113,6 @@ static safety_config fisker_init(uint16_t param) {
   FK.emergency_last = 0U;
   FK.emergency_seen = false;
   FK.vcu_cc_state = 0;
-  FK.go_req_seen = false;
-  FK.go_req_last = 0U;
-  FK.go_press = 0U;
-  FK.go_wait = 0U;
 
   // Initialize the ICC relay tracker. Seeding to "now" opens its window immediately so
   // the OEM's first bus-0 frame can't race openpilot's spoof — openpilot is already
