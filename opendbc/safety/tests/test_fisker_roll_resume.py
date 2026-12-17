@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-North/East engage ACC at the current speed; the right roller press cancels (MFS_0x514, bus 0 -> ADAS).
+North/East engage ACC at the current speed; the right roller press resumes or cancels (MFS_0x514, bus 0 -> ADAS).
 
 Engaging ACC brings back the last set speed. When North or East is pressed with ACC not engaged, moving at
 12 km/h or more and off the brake, the press reaches the ADAS as it is, and once ACC is engaged and the button
 is let go the panda adds roller clicks until the set speed (ADAS_AccTrgSpdDisp, 0x31C) matches the car's speed
-at the press, in the dash unit (ICC_DispVehSpdUnit). The roller press with ACC not engaged is left to the car
-(its own resume at the last set speed); one with ACC engaged reaches the ADAS as North (cancel).
+at the press, in the dash unit (ICC_DispVehSpdUnit). The car itself does nothing with the roller press, so one
+with ACC not engaged reaches the ADAS as North, which engages at the last set speed; one with ACC engaged reaches
+the ADAS as North too (cancel).
 """
 import unittest
 from opendbc.car.structs import CarParams
@@ -113,11 +114,21 @@ class TestFiskerRollResume(unittest.TestCase):
     self.assertFalse(any(o["up"] for o in outs[:30]))
     self.assertEqual(self.set, 50)
 
-  def test_roller_press_left_to_car_when_acc_off(self):
+  def test_roller_press_resumes_last_set_speed(self):
+    # the car does nothing with the roller press itself (routes 0000008b/8c): the ADAS gets North, which engages at
+    # the last set speed, and no clicks follow
     outs = self._run(60, btn="press")
-    self.assertEqual([o["press"] for o in outs[:3]], [1, 1, 0])
-    self.assertFalse(any(o["north"] or o["up"] or o["dn"] for o in outs))
+    self.assertEqual([(o["north"], o["press"]) for o in outs[:3]], [(1, 0), (1, 0), (0, 0)])
+    self.assertFalse(any(o["up"] or o["dn"] for o in outs))
     self.assertEqual(self.set, 21)
+
+  def test_roller_press_left_alone_when_braking_or_slow(self):
+    for speed, brake in ((50, True), (8, False)):
+      with self.subTest(speed=speed, brake=brake):
+        self.setUp()
+        self._speed(speed, brake=brake)
+        outs = [_out(self._fwd(_0x514(press=p))) for p in (1, 1, 0)]
+        self.assertEqual([(o["north"], o["press"]) for o in outs], [(0, 1), (0, 1), (0, 0)])
 
   def test_current_speed_in_mph(self):
     self._unit(mph=True)
