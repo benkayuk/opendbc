@@ -230,6 +230,7 @@ class CarState(CarStateBase):
     # FiskerAutospeed: the Hydra's 0x121 and 0x118 are parsed for autospeed.py, which the carcontroller runs and
     # reports here
     self.autospeed = bool(CP_SP.flags & FiskerFlagsSP.AUTOSPEED)
+    self.autospeed_on = False      # FiskerAutospeed, set live by card (10 Hz): off, the car's own ACC drives
     self.hydra_121 = Secoc121Counter()
     self.hydra_emergency = False   # an AEB, pre-fill, brake-jerk or brake-assist request on 0x118 in the last second
     self._emergency_frames = 0
@@ -675,7 +676,7 @@ class CarState(CarStateBase):
     ret.cruiseState.enabled = adas_enabled or vcu_enabled
     ret.cruiseState.available = adas_available or vcu_available
     # With Autospeed, sunnypilot moves off from the ADAS's standstill wait (5) itself (autospeed.py)
-    ret.cruiseState.standstill = cc_state in ((6, 11) if self.autospeed else (5, 6, 11))
+    ret.cruiseState.standstill = cc_state in ((6, 11) if self.autospeed and self.autospeed_on else (5, 6, 11))
     ret.cruiseState.speed = vcu_cc_speed if use_vcu else cc_speed
     ret.cruiseState.speedCluster = ret.cruiseState.speed
     self.acc_state = cc_state
@@ -742,7 +743,7 @@ class CarState(CarStateBase):
 
     # Autospeed: a short press of South is sunnypilot's following distance (personality), reported once the press
     # ends without turning long. The panda then keeps it from the car's ACC gap (fisker_hold_south).
-    if self.autospeed:
+    if self.autospeed and self.autospeed_on:
       south = int(mfs["MFS_RiBtnSouth"])
       if south == 1 and self._south_prev == 0:
         self._south_short = True
@@ -840,6 +841,7 @@ class CarState(CarStateBase):
     ret_sp.routeTurn = self.route_turn.next_turn()
     ret_sp.steeringYielded = self.steering_yielded
     ret_sp.autospeed = self.autospeed_state
+    ret_sp.autospeedEnabled = self.autospeed and self.autospeed_on
 
     # ---- SecOC sync (GW_Syn_All 0x20) ----
     # Trip counter = 2 bytes BE, Reset counter = 3 bytes BE, MAC = 3 bytes.

@@ -203,6 +203,7 @@ class TestCarstate(unittest.TestCase):
     # with Autospeed the car's ACC gap does nothing, so a short press of South is sunnypilot's following distance;
     # the long press stays the MADS toggle
     CS, parsers, packer = make_carstate(autospeed=autospeed)
+    CS.autospeed_on = autospeed
     events = []
     for v in seq:
       msg = packer.make_can_msg("MFS_0x514", CANBUS.pt, {"MFS_RiBtnSouth": v})
@@ -218,6 +219,7 @@ class TestCarstate(unittest.TestCase):
   def test_standstill_wait_with_autospeed(self, autospeed, acc_state, standstill):
     # Autospeed moves off from the ADAS's standstill wait itself, so sunnypilot mustn't wait for a resume there
     CS, parsers, packer = make_carstate(autospeed=autospeed)
+    CS.autospeed_on = autospeed
     msg = packer.make_can_msg("ADAS_0x313", CANBUS.cam, {"ADAS_Sts_ACC_ICC": acc_state})
     for cp in parsers.values():
       cp.update([(0, [msg])])

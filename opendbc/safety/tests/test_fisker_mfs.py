@@ -122,7 +122,12 @@ class TestFiskerMfs(unittest.TestCase):
     # with Autospeed a short press is sunnypilot's following distance, not the car's ACC gap
     self.safety.set_safety_hooks(CarParams.SafetyModel.fisker, 4)
     self.safety.init_tests()
+    self.safety.set_timer(1_000_000)
+    self.assertEqual(self._south_seq([0, 1, 1, 0, 0, 0]), [0, 0, 0, 1, 1, 0], "switched off: still the car's ACC gap")
+    self.assertFalse(self.safety.safety_tx_hook(libsafety_py.make_CANPacket(0x614, 1, bytes(8))), "never transmitted")
     self.assertEqual(self._south_seq([0, 1, 1, 0, 0, 0]), [0] * 6)
+    self.safety.set_timer(1_600_000)
+    self.assertEqual(self._south_seq([0, 1, 1, 0, 0, 0]), [0, 0, 0, 1, 1, 0], "no word for 0.5 s: switched off")
 
   def test_south_replay_capped(self):
     out = self._south_seq([1] * 25 + [0] * 15)

@@ -169,6 +169,7 @@ class CarStateSP:
   routeTurn: 'CarStateSP.RouteTurn' = field(default_factory=lambda: CarStateSP.RouteTurn())
   steeringYielded: bool = auto_field()  # lateral engaged, but the port has stopped steering and left the wheel to the driver
   autospeed: 'CarStateSP.AutospeedState' = field(default_factory=lambda: CarStateSP.AutospeedState.off)
+  autospeedEnabled: bool = auto_field()  # Fisker: Autospeed switched on (FiskerAutospeed); off, the car's own ACC drives
 
   class AutospeedState(StrEnum):
     off = auto()          # the car's own ACC request goes to the car

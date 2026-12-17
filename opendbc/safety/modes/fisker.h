@@ -28,6 +28,8 @@ typedef struct {
   int adas_cc_state;
   int vcu_cc_state;
   bool autospeed;
+  bool autospeed_on_seen;
+  uint32_t autospeed_on_last;  // last "Autospeed switched on" frame (0x614 on bus 1), 10 Hz while it is
   uint32_t emergency_last;  // last Hydra 0x118 with an AEB, pre-fill, brake-jerk or HBA request
   bool emergency_seen;
   FiskerCandidate accel_cand[64][FISKER_CAND_SLOTS];
@@ -539,9 +541,17 @@ static bool fisker_east_to_cancel(CANPacket_t *to_send) {
 // MADS toggle, but it starts as a short press, so it changed the gap as well. The ADAS now
 // sees South only once the press has ended without turning long: the same number of
 // Pressed frames, replayed right after release. A long press never reaches the ADAS. The
-// gap still changes on a short press, just after release instead of during it. With Autospeed the short
-// press is sunnypilot's following distance instead (carstate), and never reaches the ADAS either.
+// gap still changes on a short press, just after release instead of during it. With Autospeed switched on the
+// short press is sunnypilot's following distance instead (carstate), and never reaches the ADAS either.
 #define FISKER_SOUTH_MAX_FRAMES  10U   // replay cap (0x514 is 20 Hz; a tap is 1-3 frames)
+
+#define FISKER_AUTOSPEED_ON_ADDR  0x614U
+#define FISKER_AUTOSPEED_ON_US    500000U
+
+// Autospeed switched on (FiskerAutospeed, live): the carcontroller says so at 10 Hz
+static bool fisker_autospeed_on(void) {
+  return FK.autospeed && FK.autospeed_on_seen && (safety_get_ts_elapsed(safety_ts, FK.autospeed_on_last) < FISKER_AUTOSPEED_ON_US);
+}
 
 static bool fisker_hold_south(CANPacket_t *to_send) {
   uint8_t south = to_send->data[4] & 0x03U;                // MFS_RiBtnSouth 33|2
@@ -558,7 +568,7 @@ static bool fisker_hold_south(CANPacket_t *to_send) {
     to_send->data[4] &= 0xFCU;
     modified = true;
   } else {
-    if (!FK.south_long && (FK.south_held > 0U) && !FK.autospeed) {
+    if (!FK.south_long && (FK.south_held > 0U) && !fisker_autospeed_on()) {
       FK.south_replay = FK.south_held;
     }
     FK.south_held = 0U;
@@ -942,6 +952,13 @@ static bool fisker_tx_hook(const CANPacket_t *msg) {
     tx = false;
   }
 
+  // Autospeed switched on (0x614 on bus 1, only in the TX list with the Autospeed flag): rejected, see fisker_autospeed_on
+  if ((msg->addr == FISKER_AUTOSPEED_ON_ADDR) && (msg->bus == 1U)) {
+    FK.autospeed_on_last = safety_ts;
+    FK.autospeed_on_seen = true;
+    tx = false;
+  }
+
   // ICC settings spoof (0x52A, bus 2): record the TX timestamp so the fwd_hook knows
   // whether the ICC's own 0x52A should still be blocked bus 0 -> bus 2.
   if ((msg->addr == 0x52AU) && (msg->bus == 2U)) {
@@ -1040,6 +1057,7 @@ static safety_config fisker_init(uint16_t param) {
     {0x1D0, 0, 8, .check_relay = true, .disable_static_blocking = true},    // steering angle (fwd path; see fisker_fwd_modify)
     {0x5D0, 1, 8, .check_relay = false},                                    // 0x1D0 candidate pool (buffered, then rejected: never sent on bus 1)
     {0x521, 1, 8, .check_relay = false},                                    // 0x121 candidate pool (Autospeed; same)
+    {0x614, 1, 8, .check_relay = false},                                    // Autospeed switched on (rejected; see fisker_autospeed_on)
     {0x1C0, 0, 8, .check_relay = true, .disable_static_blocking = true},    // lateral activation
     {0x52A, 2, 8, .check_relay = false},                                    // ICC settings spoof (bus 2)
     {0x35B, 2, 8, .check_relay = false},                                    // ICC SVS/BSD/APA settings (bus 2)
@@ -1112,6 +1130,8 @@ static safety_config fisker_init(uint16_t param) {
   FK.accel_sub_seen = false;
   FK.emergency_last = 0U;
   FK.emergency_seen = false;
+  FK.autospeed_on_seen = false;
+  FK.autospeed_on_last = 0U;
   FK.vcu_cc_state = 0;
 
   // Initialize the ICC relay tracker. Seeding to "now" opens its window immediately so

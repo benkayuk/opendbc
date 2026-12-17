@@ -8,7 +8,7 @@ import unittest
 from opendbc.can import CANPacker
 from opendbc.car import Bus, structs
 from opendbc.car.fisker.autospeed import Autospeed, AutospeedState
-from opendbc.car.fisker.carcontroller import ACCEL_CANDIDATE_ADDR, LAT_CANDIDATE_BUS, CarController
+from opendbc.car.fisker.carcontroller import ACCEL_CANDIDATE_ADDR, AUTOSPEED_ON_ADDR, LAT_CANDIDATE_BUS, CarController
 from opendbc.car.fisker.carstate import EMERGENCY_HOLD_FRAMES, CarState
 from opendbc.car.fisker.fiskercan import FiskerCAN, fisker_plain_checksum
 from opendbc.car.fisker.interface import CarInterface
@@ -82,16 +82,16 @@ def make_car(autospeed=True):
 
 
 class TestAutospeedToggle(unittest.TestCase):
-  @parameterized("value,on", [("0", False), ("1", True), (None, False)])
-  def test_toggle_sets_the_flags(self, value, on):
+  @parameterized("value", ["0", "1", None])
+  def test_always_set_up(self, value):
+    # FiskerAutospeed switches it live (CarState.autospeed_on), so the car port is always set up for it
     from opendbc.sunnypilot.car.interfaces import _initialize_fisker
     CP, CP_SP = make_car(autospeed=False)
     _initialize_fisker(CP, CP_SP, {} if value is None else {"FiskerAutospeed": value})
-    assert CP.openpilotLongitudinalControl == on
-    assert bool(CP_SP.flags & FiskerFlagsSP.AUTOSPEED) == on
-    assert bool(CP.safetyConfigs[0].safetyParam & FiskerSafetyFlags.AUTOSPEED) == on
-    if on:
-      self.assertAlmostEqual(CP.stopAccel, P.AUTOSPEED_STOP_ACCEL, places=5)
+    assert CP.openpilotLongitudinalControl
+    assert CP_SP.flags & FiskerFlagsSP.AUTOSPEED
+    assert CP.safetyConfigs[0].safetyParam & FiskerSafetyFlags.AUTOSPEED
+    self.assertAlmostEqual(CP.stopAccel, P.AUTOSPEED_STOP_ACCEL, places=5)
 
   def test_no_alpha_longitudinal(self):
     CP = CarInterface.get_params(CAR.FISKER_OCEAN, {0: {}, 1: {}, 2: {}}, [], alpha_long=True, is_release=False, docs=False)
@@ -152,12 +152,14 @@ class TestHydraParsing(unittest.TestCase):
 
 
 class TestAutospeedCandidates(unittest.TestCase):
-  def run_controller(self, autospeed=True, long_active=True, acc_state=3, gas=False, emergency=False, brake=False):
+  def run_controller(self, autospeed=True, long_active=True, acc_state=3, gas=False, emergency=False, brake=False, on=True,
+                     addr=ACCEL_CANDIDATE_ADDR):
     CP, CP_SP = make_car(autospeed)
     controller = CarController(DBC[CAR.FISKER_OCEAN], CP, CP_SP)
     controller.secoc_key_verified = True
     controller.secoc_key = bytes(16)
     CS = CarState(CP, CP_SP)
+    CS.autospeed_on = on
     CS.out = structs.CarState(vEgo=50 * KPH, gasPressed=gas, brakePressed=brake)
     CS.out.cruiseState.enabled = True
     CS.acc_state = acc_state
@@ -168,7 +170,7 @@ class TestAutospeedCandidates(unittest.TestCase):
     CC = structs.CarControl(enabled=True, longActive=long_active)
     CC.actuators.accel = -1.0
     _, sends = controller.update(CC.as_reader(), structs.CarControlSP(), CS, 0)
-    return CS, [(data, bus) for a, data, bus in sends if a == ACCEL_CANDIDATE_ADDR]
+    return CS, [(data, bus) for a, data, bus in sends if a == addr]
 
   def test_candidates_around_the_hydra_counters(self):
     CS, cands = self.run_controller()
@@ -181,10 +183,23 @@ class TestAutospeedCandidates(unittest.TestCase):
       assert data[0] == fisker_plain_checksum(0x121, data)
       self.assertAlmostEqual(accel_of(data), 0.5 - STEP, places=3)
 
-  @parameterized("kw", [{"autospeed": False}, {"long_active": False}, {"acc_state": 4}, {"gas": True}, {"emergency": True}])
+  @parameterized("kw", [{"autospeed": False}, {"long_active": False}, {"acc_state": 4}, {"gas": True}, {"emergency": True},
+                        {"on": False}])
   def test_no_candidates(self, kw):
     CS, cands = self.run_controller(**kw)
     assert cands == []
+
+  @parameterized("on", [True, False])
+  def test_switched_on_tells_the_panda(self, on):
+    _, frames = self.run_controller(on=on, addr=AUTOSPEED_ON_ADDR)
+    assert frames == ([(bytes(8), LAT_CANDIDATE_BUS)] if on else [])
+
+  def test_switched_off_hands_back_smoothly(self):
+    a = Autospeed()
+    for _ in range(300):
+      a.update(True, True, -1.0, 0.5)
+    out = [a.update(True, False, -1.0, 0.5) for _ in range(5)]
+    self.assertAlmostEqual(out[0], -1.0 + STEP, msg="switched off (active=False): back to the Hydra's at the jerk limit")
 
   def test_candidates_in_the_standstill_wait(self):
     CS, cands = self.run_controller(acc_state=5)
