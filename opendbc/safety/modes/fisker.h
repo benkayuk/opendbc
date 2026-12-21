@@ -287,7 +287,7 @@ static void fisker_update_cruise(void) {
 // window of fully-stamped 0x121 payloads as 0x521 on bus 1 (buffered, never sent), and fisker_fwd_modify
 // swaps the one matching the Hydra's counters in for the Hydra's own frame on its way to the VCU, only when
 // ALL of these hold:
-//  * ACC Active (ADAS_Sts_ACC_ICC 3, not Override) or in its standstill wait (5), and controls allowed. In the
+//  * ACC Active (ADAS_Sts_ACC_ICC 3, not Override) or in its standstill wait (5 or the go prompt 11), and controls allowed. In the
 //    wait the ADAS holds the car and needs the driver to move off, but still reports longitudinal control
 //    active to the VCU (ADAS_LgtCtrl_Sts 3; route 00000028 seg 8), so Autospeed moves off itself
 //  * both frames ADAS_LgtCtrl_AccelVld Valid
@@ -309,6 +309,7 @@ static void fisker_update_cruise(void) {
 #define FISKER_ACCEL_BRAKE_MARGIN    615      //  0.3 m/s^2
 #define FISKER_ACC_STATE_ACTIVE      3
 #define FISKER_ACC_STATE_STANDSTILL  5   // the ADAS's standstill wait (~5 s after stopping): it holds, and won't move off itself
+#define FISKER_ACC_STATE_GO_PROMPT   11  // Standstill_GoNotification: still holding, asking the driver to move off (route 0000008e)
 
 static int fisker_get_accel(const uint8_t *data) {
   return (data[2] << 8) | data[3];          // ADAS_LgtCtrl_AccelReq 23|16
@@ -342,7 +343,8 @@ static void fisker_autospeed_modify(CANPacket_t *to_send) {
   uint32_t now = safety_ts;
   int emitted = fisker_get_accel(to_send->data);
   bool armed = safety_get_ts_elapsed(now, FK.accel_cand_last_rx) < FISKER_CAND_ARM_US;
-  bool acc_on = (FK.adas_cc_state == FISKER_ACC_STATE_ACTIVE) || (FK.adas_cc_state == FISKER_ACC_STATE_STANDSTILL);
+  bool acc_on = (FK.adas_cc_state == FISKER_ACC_STATE_ACTIVE) || (FK.adas_cc_state == FISKER_ACC_STATE_STANDSTILL) ||
+                (FK.adas_cc_state == FISKER_ACC_STATE_GO_PROMPT);
   if (armed && safety.controls_allowed && acc_on &&
       fisker_accel_valid(to_send->data) && !fisker_emergency_active()) {
     const FiskerCandidate *c = fisker_cand_find(FK.accel_cand, to_send);

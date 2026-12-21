@@ -74,6 +74,7 @@ ACCEL_CANDIDATE_ADDR = 0x521
 AUTOSPEED_ON_ADDR = 0x614    # Autospeed switched on, to the panda at 10 Hz on LAT_CANDIDATE_BUS (rejected, never sent)
 ACC_STANDSTILL = 5           # ADAS_Sts_ACC_ICC: holding at a standstill, waiting for the driver to resume
 ACC_ACTIVE = 3               # ADAS_Sts_ACC_ICC Active (not Override, not standstill)
+ACC_GO_PROMPT = 11          # ADAS_Sts_ACC_ICC Standstill_GoNotification: stopped, asking the driver to move off
 # The window has to cover the whole round trip: OEM frame -> panda -> pandad -> card ->
 # sendcan -> panda. Candidate k is used ~(10*k - latency) ms after it reaches panda, and
 # panda only uses candidates younger than FISKER_CAND_FRESH_US (60 ms). Upstream's -1..+3
@@ -407,7 +408,7 @@ class CarController(CarControllerBase):
     hydra = CS.hydra_121
     # The car's ACC stays on when sunnypilot can't engage or disengages for a fault (this port never cancels it):
     # then CC.longActive is False and the request goes back to the Hydra's own.
-    allowed = (secoc_ok and CS.out.cruiseState.enabled and CS.acc_state in (ACC_ACTIVE, ACC_STANDSTILL) and hydra.valid and
+    allowed = (secoc_ok and CS.out.cruiseState.enabled and CS.acc_state in (ACC_ACTIVE, ACC_STANDSTILL, ACC_GO_PROMPT) and hydra.valid and
                not CS.hydra_emergency and not CS.out.gasPressed and not CS.out.brakePressed)
     # switched off (FiskerAutospeed, live) it hands back to the Hydra's request at AUTOSPEED_JERK, as when sunnypilot
     # stops controlling the speed, and takes over the same way when switched on
