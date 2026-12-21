@@ -44,7 +44,7 @@ class TestLongFrames(unittest.TestCase):
   def test_accel_cap_matches_panda(self):
     from opendbc.car.fisker.interface import CarInterface
     from opendbc.car.fisker.values import CarControllerParams
-    assert CarControllerParams.ACCEL_MAX == 1.0
-    assert CarInterface.get_pid_accel_limits(None, None, 10.0, 20.0) == (CarControllerParams.ACCEL_MIN, 1.0)
+    assert CarControllerParams.ACCEL_MAX == 1.5
+    assert CarInterface.get_pid_accel_limits(None, None, 10.0, 20.0) == (CarControllerParams.ACCEL_MIN, 1.5)
     d = make().create_accel_command(CarControllerParams.ACCEL_MAX, True, 0)[1]
-    assert (d[2] << 8) | d[3] == 34822   # FISKER_ACCEL_MAX in safety/modes/fisker.h
+    assert (d[2] << 8) | d[3] == 35846   # FISKER_ACCEL_MAX in safety/modes/fisker.h

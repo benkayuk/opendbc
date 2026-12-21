@@ -252,7 +252,7 @@ static bool fisker_cand_armed(void) {
 #define FISKER_MAX_ANGLE_CAN 9600   // 600 deg * 16 CAN/deg
 
 // Accel: raw CAN at 0.0004882 m/s^2/LSB, offset -16 m/s^2. raw = (accel + 16) / 0.0004882
-#define FISKER_ACCEL_MAX      34822  // +1.0 m/s^2 (CarControllerParams.ACCEL_MAX)
+#define FISKER_ACCEL_MAX      35846  // +1.5 m/s^2 (CarControllerParams.ACCEL_MAX)
 #define FISKER_ACCEL_MIN      25604  // -3.5 m/s^2 (CarControllerParams.ACCEL_MIN)
 
 
@@ -297,7 +297,7 @@ static void fisker_update_cruise(void) {
 //    Autospeed never brakes less than the car's own ACC when it brakes hard. On route 0000008d (Dec 21)
 //    the Hydra asked -3.5 for a nearly stopped car while Autospeed was still at -2.7, and the ACC switched
 //    itself off (3 -> 8 -> 10 -> 2) with the car 35 m behind it
-//  * the candidate is within FISKER_ACCEL_MIN..FISKER_ACCEL_MAX (-3.5..+1.0 m/s^2)
+//  * the candidate is within FISKER_ACCEL_MIN..FISKER_ACCEL_MAX (-3.5..+1.5 m/s^2)
 //  * it is at most 0.1 m/s^2 (10 m/s^3) away from the last value forwarded, or from the last
 //    candidate forwarded within 250 ms, so a missed frame resumes where it left off
 // Otherwise the Hydra's own frame goes through untouched, as it does with the toggle off.

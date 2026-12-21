@@ -2,7 +2,7 @@
 """
 Panda side of the Fisker Autospeed: sunnypilot does the longitudinal control with the car's own ACC (the Hydra)
 running underneath, and sunnypilot's 0x121 candidates (0x521 on bus 1) replace the Hydra's 0x121 on its way to the
-VCU, up or down, within -3.5..+1.0 m/s^2 and a per-frame step, while ACC is Active and the Hydra isn't asking the
+VCU, up or down, within -3.5..+1.5 m/s^2 and a per-frame step, while ACC is Active and the Hydra isn't asking the
 ESP for an emergency stop.
 """
 import unittest
@@ -134,8 +134,8 @@ class TestFiskerAutospeed(unittest.TestCase):
     self.assertFalse(ours, "nothing to step from before the Hydra's first frame")
 
   def test_limits(self):
-    self._ramp_to(0.9, 1.0)
-    self.assertFalse(self._step(0.9, 1.05)[2], "above +1.0 m/s^2 the Hydra's own frame goes through")
+    self._ramp_to(1.4, 1.5)
+    self.assertFalse(self._step(1.4, 1.55)[2], "above +1.5 m/s^2 the Hydra's own frame goes through")
     self._init(AUTOSPEED)
     self._ramp_to(-3.4, -3.5)
     emit, got, ours = self._step(-3.4, -3.55)
