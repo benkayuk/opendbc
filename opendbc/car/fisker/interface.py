@@ -48,6 +48,11 @@ class CarInterface(CarInterfaceBase):
     # car. sunnypilot's longitudinal control is the FiskerAutospeed toggle instead (opendbc/sunnypilot/car/interfaces.py,
     # autospeed.py), with the car's ACC left running underneath.
     ret.alphaLongitudinalAvailable = False
+    # The car takes 0x121 as a push with no allowance for the slope (the car's own ACC corrects for it itself):
+    # on route 0000008d's climbs a hold request (~0) slowed the car at -0.18 m/s^2. An integral term on
+    # a_target - aEgo (wheel speeds) makes up the difference, as on Ford.
+    ret.longitudinalTuning.kiBP = [0.]
+    ret.longitudinalTuning.kiV = [0.5]
 
     ret.minSteerSpeed = 0.0
 

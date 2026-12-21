@@ -225,6 +225,7 @@ EMERGENCY_HOLD_FRAMES = 100   # carstate updates (1 s) the Hydra's own 0x121 kee
 class CarState(CarStateBase):
   def __init__(self, CP, CP_SP):
     super().__init__(CP, CP_SP)
+    self.accel_sensor = 0.0  # YRS_LgtAcce in m/s^2: feels the slope too, so not aEgo
     # FiskerBasicCruise: the VCU's basic cruise also counts (cars without ACC coded)
     self.vcu_basic_cruise = bool(CP_SP.flags & FiskerFlagsSP.VCU_BASIC_CRUISE)
     # FiskerAutospeed: the Hydra's 0x121 and 0x118 are parsed for autospeed.py, which the carcontroller runs and
@@ -394,7 +395,7 @@ class CarState(CarStateBase):
     """Nothing for the car's own driver assistance to do, so the takeover's ~35 ms bus cut can't interrupt it
     (values.TAKEOVER_STEADY_FRAMES): no braking, the wheel near straight, and no ACC, lane keeping or collision warning."""
     return (ret.gearShifter in (GearShifter.drive, GearShifter.eco, GearShifter.sport) and not ret.standstill and not ret.brakePressed and
-            ret.aEgo > TAKEOVER_MIN_ACCEL and abs(ret.steeringAngleDeg) < TAKEOVER_MAX_STEER_ANGLE and
+            self.accel_sensor > TAKEOVER_MIN_ACCEL and abs(ret.steeringAngleDeg) < TAKEOVER_MAX_STEER_ANGLE and
             not ret.cruiseState.enabled and self.eps_lat_sts != 2 and facm_sts not in FACM_ACTIVE_STATES)
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
@@ -426,8 +427,10 @@ class CarState(CarStateBase):
     # ---- IMU ----
     yrs112 = cp_pt.vl["YRS_0x112"]
     ret.yawRate = yrs112["YRS_YawRate"] * CV.DEG_TO_RAD
-    # YRS_LgtAcce is g; convert to m/s^2 via gravity
-    ret.aEgo = cp_pt.vl["YRS_0x113"]["YRS_LgtAcce"] * 9.81
+    # aEgo stays the wheel-speed one from update_speed_kf above. YRS_LgtAcce (the accelerometer) also feels the
+    # slope: uphill it read about +0.2 m/s^2 while the car was slowing (route 0000008d), which would push
+    # sunnypilot's longitudinal correction (a_target - aEgo) the wrong way. The takeover gate keeps using it.
+    self.accel_sensor = cp_pt.vl["YRS_0x113"]["YRS_LgtAcce"] * 9.81
 
     # ---- Steering ----
     eps_ang = cp_pt.vl["EPS_0x1C2"]
