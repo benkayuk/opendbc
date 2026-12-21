@@ -53,6 +53,8 @@ typedef struct {
   uint8_t lka_sts;  // ADAS_LKASts, from ADAS_0x314
   bool east_prev;
   bool east_as_cancel;
+  bool east_rx_prev;
+  bool east_rx_slow;  // the current East press started stopped or crawling with ACC not engaged
   uint8_t south_held;  // Pressed frames of the current press, while short
   bool south_long;  // the current press has turned long (or invalid)
   uint8_t south_replay;  // Pressed frames left to hand on after a short press
@@ -291,6 +293,10 @@ static void fisker_update_cruise(void) {
 //  * both frames ADAS_LgtCtrl_AccelVld Valid
 //  * the Hydra has not asked for AEB, brake pre-fill, a brake jerk or HBA on 0x118 in the last second:
 //    in an emergency the car's own request always goes through
+//  * the Hydra is not braking hard (below -1.5 m/s^2) and more than 0.3 m/s^2 harder than the candidate:
+//    Autospeed never brakes less than the car's own ACC when it brakes hard. On route 0000008d (Dec 21)
+//    the Hydra asked -3.5 for a nearly stopped car while Autospeed was still at -2.7, and the ACC switched
+//    itself off (3 -> 8 -> 10 -> 2) with the car 35 m behind it
 //  * the candidate is within FISKER_ACCEL_MIN..FISKER_ACCEL_MAX (-3.5..+1.0 m/s^2)
 //  * it is at most 0.1 m/s^2 (10 m/s^3) away from the last value forwarded, or from the last
 //    candidate forwarded within 250 ms, so a missed frame resumes where it left off
@@ -299,6 +305,8 @@ static void fisker_update_cruise(void) {
 #define FISKER_ACCEL_STEP            205      //  0.1 m/s^2 per 10 ms frame
 #define FISKER_ACCEL_RESUME_US       250000U
 #define FISKER_EMERGENCY_HOLD_US     1000000U
+#define FISKER_ACCEL_HARD_BRAKE      29701    // -1.5 m/s^2
+#define FISKER_ACCEL_BRAKE_MARGIN    615      //  0.3 m/s^2
 #define FISKER_ACC_STATE_ACTIVE      3
 #define FISKER_ACC_STATE_STANDSTILL  5   // the ADAS's standstill wait (~5 s after stopping): it holds, and won't move off itself
 
@@ -340,8 +348,10 @@ static void fisker_autospeed_modify(CANPacket_t *to_send) {
     const FiskerCandidate *c = fisker_cand_find(FK.accel_cand, to_send);
     if ((c != NULL) && c->ok) {
       int accel = fisker_get_accel(c->data);
+      bool hydra_brakes_harder = (emitted < FISKER_ACCEL_HARD_BRAKE) && (emitted < (accel - FISKER_ACCEL_BRAKE_MARGIN));
       bool resume = FK.accel_sub_seen && (safety_get_ts_elapsed(now, FK.accel_last_sub_ts) < FISKER_ACCEL_RESUME_US);
-      if (fisker_accel_step_ok(accel, FK.accel_last_fwd) || (resume && fisker_accel_step_ok(accel, FK.accel_last_sub))) {
+      if (!hydra_brakes_harder &&
+          (fisker_accel_step_ok(accel, FK.accel_last_fwd) || (resume && fisker_accel_step_ok(accel, FK.accel_last_sub)))) {
         for (int i = 0; i < 8; i++) {
           to_send->data[i] = c->data[i];
         }
@@ -596,6 +606,7 @@ static bool fisker_hold_south(CANPacket_t *to_send) {
 // reaches the ADAS as North for as long as it is held, which engages ACC at its last set speed (no
 // clicks to the current speed). A press that starts with ACC engaged reaches the ADAS as North too,
 // which cancels ACC (steering, like after braking, stays).
+#define FISKER_EAST_SLOW_MAX_SPEED    (10.0f * KPH_TO_MS)   // East = steering toggle below this, ACC off
 #define FISKER_RESUME_MIN_SPEED       (12.0f * KPH_TO_MS)   // the ADAS refuses ACC below ~10 km/h
 #define FISKER_RESUME_ENGAGE_FRAMES   20U                   // 1 s after the button is let go for ACC to engage (0x514 is 20 Hz)
 #define FISKER_RESUME_SETTLE_FRAMES   4U                    // after engaging and after the clicks, for the set speed to catch up
@@ -840,9 +851,24 @@ static void fisker_rx_hook(const CANPacket_t *msg) {
     // follow-distance adjustment, so firing MADS on it would clash. Openpilot's carstate
     // uses the same long-press-only predicate for the ButtonType.lkas edge, keeping the
     // two sides in lockstep.
+    //
+    // East pressed stopped or crawling with ACC not engaged is sunnypilot's steering toggle too
+    // (carstate EAST_SLOW_MAX_SPEED, 8 km/h: the ADAS won't engage ACC that slowly). Without it
+    // here, sunnypilot turned steering on and the panda didn't, and 2 s later sunnypilot showed
+    // "Controls Mismatch: Lateral" (route 0000008d, Dec 21). The limit here is a little higher
+    // than carstate's, so a press near it can't turn steering on in sunnypilot alone.
     if (msg->addr == 0x514U) {
       int rbs = msg->data[4] & 0x03U;
-      safety.mads_button_press = (rbs == 2) ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
+      bool east = ((msg->data[4] >> 4) & 0x03U) != 0U;   // MFS_RiBtnEast 37|2
+      if (east && !FK.east_rx_prev) {
+        FK.east_rx_slow = !safety.cruise_engaged_prev &&
+                          (safety.vehicle_speed.max < ROUND(FISKER_EAST_SLOW_MAX_SPEED * VEHICLE_SPEED_FACTOR));
+      } else if (!east) {
+        FK.east_rx_slow = false;
+      } else {
+      }
+      FK.east_rx_prev = east;
+      safety.mads_button_press = ((rbs == 2) || FK.east_rx_slow) ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
     }
   }
 
@@ -1102,6 +1128,8 @@ static safety_config fisker_init(uint16_t param) {
   FK.lka_sts = 0U;
   FK.east_prev = false;
   FK.east_as_cancel = false;
+  FK.east_rx_prev = false;
+  FK.east_rx_slow = false;
   FK.south_held = 0U;
   FK.south_long = false;
   FK.south_replay = 0U;

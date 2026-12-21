@@ -154,10 +154,21 @@ class TestFiskerAutospeed(unittest.TestCase):
 
   def test_follows_ours_whatever_the_hydra_does(self):
     self._ramp_to(0.0, -1.0)
-    for hydra in (0.5, 1.0, -1.8, -0.5):
+    for hydra in (0.5, 1.0, -1.4, -0.5):
       emit, got, ours = self._step(hydra, -1.0)
       self.assertTrue(ours)
       self.assertEqual(got, -1.0)
+
+  def test_never_brakes_less_than_the_hydra_braking_hard(self):
+    # route 0000008d: the Hydra at -3.5 for a nearly stopped car, Autospeed still at -2.7
+    self._ramp_to(-1.0, -1.2)
+    self.assertTrue(self._step(-1.45, -1.25)[2], "the Hydra not braking hard: ours")
+    self.assertTrue(self._step(-1.6, -1.35)[2], "braking hard but within 0.3 m/s^2 of ours: ours")
+    emit, got, ours = self._step(-2.9, -1.45)
+    self.assertTrue(emit)
+    self.assertFalse(ours, "braking hard and harder than ours: the Hydra's own frame")
+    self.assertEqual(got, -2.9)
+    self.assertTrue(self._step(-2.9, -2.85)[2], "ours again once it brakes as hard, within a step of the Hydra's")
 
   def test_emergency_hands_back(self):
     for kw in ({"aeb": 1}, {"prefill": 1}, {"jerk": 1}, {"hba": 2}):

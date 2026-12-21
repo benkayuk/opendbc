@@ -383,9 +383,36 @@ class TestFiskerHooks(unittest.TestCase):
     for value in range(4):
       with self.subTest(value=value):
         dat = bytearray(8)
-        dat[4] = 0xFC | value
+        dat[4] = 0xCC | value  # East (bits 5-4) released
         self._rx(0x514, dat)
         self.assertEqual(self.safety.get_mads_button_press(), int(value == 2))
+
+  def _speed(self, kph):
+    dat = bytearray(8)
+    raw = int(kph * 10)
+    dat[5], dat[6] = raw >> 8, raw & 0xFF
+    for _ in range(10):
+      self._rx(0x318, dat)
+
+  def _east(self, pressed):
+    dat = bytearray(8)
+    dat[4] = 0x10 if pressed else 0x00
+    self._rx(0x514, dat)
+    return self.safety.get_mads_button_press()
+
+  def test_east_slow_is_mads_button(self):
+    # sunnypilot's carstate reports East stopped or crawling, ACC not engaged, as the steering button
+    self._speed(0)
+    self.assertEqual(self._east(True), 1)
+    self.assertEqual(self._east(True), 1)  # held
+    self.assertEqual(self._east(False), 0)
+
+  def test_east_not_mads_button_when_moving(self):
+    self._speed(20)
+    self.assertEqual(self._east(True), 0)
+    self._speed(0)
+    self.assertEqual(self._east(True), 0)  # decided once, at the press's start
+    self.assertEqual(self._east(False), 0)
 
   def test_steer_angle(self):
     self.safety.set_controls_allowed(True)
