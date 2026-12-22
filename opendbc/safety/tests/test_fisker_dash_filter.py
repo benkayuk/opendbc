@@ -164,5 +164,44 @@ class TestFiskerDashFilter(unittest.TestCase):
     self.assertEqual(bytes(pkt.data[0:8]), bytes(d))
 
 
+class TestFiskerGoPromptFilter(unittest.TestCase):
+  """With Autospeed on, the ACC's press-to-go prompt (state 11: text 15 + amber chime) is hidden."""
+  def setUp(self):
+    self.safety = libsafety_py.libsafety
+    self.safety.set_safety_hooks(CarParams.SafetyModel.fisker, 4)  # Autospeed
+    self.safety.init_tests()
+    self.safety.set_timer(1_000_000)
+
+  def _acc(self, state):
+    d = bytearray(8)
+    d[4] = state & 0x0F
+    self.safety.safety_rx_hook(libsafety_py.make_CANPacket(0x313, 2, bytes(d)))
+
+  def _autospeed_on(self):
+    self.assertFalse(self.safety.safety_tx_hook(libsafety_py.make_CANPacket(0x614, 1, bytes(8))))
+
+  def _warn(self, text, chime):
+    d = _0x317(text=text, chime=chime)
+    pkt = libsafety_py.make_CANPacket(0x317, 2, bytes(d))
+    self.assertTrue(self.safety.safety_fwd_modify_hook(pkt))
+    out = bytes(pkt.data[0:8])
+    self.assertEqual(out[0], fisker_plain_checksum(0x317, out))
+    return out[3] & 0x3F, out[2] >> 3
+
+  def test_hidden_with_autospeed_on_in_the_go_prompt(self):
+    self._autospeed_on()
+    self._acc(11)
+    self.assertEqual(self._warn(15, 4), (0, 0))
+
+  def test_kept_otherwise(self):
+    self._acc(11)
+    self.assertEqual(self._warn(15, 4), (15, 4), "Autospeed switched off")
+    self._autospeed_on()
+    self._acc(5)
+    self.assertEqual(self._warn(15, 4), (15, 4), "not in the go prompt")
+    self._acc(11)
+    self.assertEqual(self._warn(OTHER_TEXT, FAULT_CHIME), (OTHER_TEXT, FAULT_CHIME), "other warnings untouched")
+
+
 if __name__ == "__main__":
   unittest.main()

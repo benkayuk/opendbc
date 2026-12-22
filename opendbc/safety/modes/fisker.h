@@ -384,6 +384,12 @@ static void fisker_autospeed_modify(CANPacket_t *to_send) {
 #define FISKER_ACC_FAULT_TEXT         7U         // ADAS_IDS_WarnTxtReq ACC_fault
 #define FISKER_ADAS_FAULT_CHIME       3U         // ADAS_ChimeReq Fault_chime
 #define FISKER_0x317_DATA_ID          205U       // E2E DataID of ADAS_0x317
+// With Autospeed the car stops further back than the ACC would (openpilot's gap), so the ACC goes straight to its
+// "press to go" state (ADAS_Sts_ACC_ICC 11) and asks for it the whole stop: text 15 (unnamed in the matrix) with
+// the amber warning chime every few seconds (route 00000090, Dec 22). Autospeed moves off itself, so both are hidden.
+#define FISKER_GO_PROMPT_TEXT         15U
+#define FISKER_GO_PROMPT_CHIME        4U         // ADAS_ChimeReq Warning_light_amber
+static bool fisker_autospeed_on(void);
 
 static void fisker_update_acc_fault_filter(void) {
   uint32_t now = safety_ts;
@@ -493,6 +499,16 @@ static void fisker_filter_dash_warnings(CANPacket_t *to_send) {
   // the fault chime only goes with a warning we hid
   if (modified && (chime == FISKER_ADAS_FAULT_CHIME)) {
     to_send->data[2] &= 0x07U;
+  }
+  if ((FK.adas_cc_state == 11) && fisker_autospeed_on()) {
+    if (text == FISKER_GO_PROMPT_TEXT) {
+      to_send->data[3] &= 0xC0U;
+      modified = true;
+    }
+    if (chime == FISKER_GO_PROMPT_CHIME) {
+      to_send->data[2] &= 0x07U;
+      modified = true;
+    }
   }
   if (modified) {
     to_send->data[0] = fisker_crc8_j1850(FISKER_0x317_DATA_ID, &to_send->data[1], 7);
