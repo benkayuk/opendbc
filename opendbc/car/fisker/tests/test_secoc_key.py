@@ -70,7 +70,7 @@ class TestSecocRecovery(unittest.TestCase):
       self.assertIsNone(recover_secoc_key_with_deadline(frames))
 
   def test_transport_error_is_safe(self):
-    def fail(**kwargs):
+    def fail(wait_for_one=False):
       raise RuntimeError('sensitive ECU response')
     with self.assertLogs(carlog, level='DEBUG') as logs:
       self.assertIsNone(recover_secoc_key(fail, lambda msgs: None))
@@ -89,7 +89,7 @@ class TestSecocRecovery(unittest.TestCase):
 def recover_secoc_key_with_deadline(frames):
   with patch('opendbc.car.fisker.secoc_key.RECOVERY_TIMEOUT', 0.02), \
        patch('opendbc.car.fisker.secoc_key.FALLBACK_TIMEOUT', 0.02):
-    return recover_secoc_key(lambda **kwargs: [frames], lambda msgs: None)
+    return recover_secoc_key(lambda wait_for_one=False: [frames], lambda msgs: None)
 
 
 OTHER = bytes(range(16, 32))  # a second synthetic key, never a vehicle key
@@ -113,7 +113,7 @@ class Bus:
   def send(self, messages):
     for addr, data, bus in messages:
       resp = self.req_to_resp.get(addr)
-      if resp not in self.plan or bus != 0:
+      if resp is None or resp not in self.plan or bus != 0:
         continue
       mode, key = self.plan[resp]
       if data[:4] == b'\x03\x22\xef\xf5':

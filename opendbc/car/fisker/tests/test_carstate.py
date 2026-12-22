@@ -171,7 +171,7 @@ class TestCarstate(unittest.TestCase):
     from opendbc.sunnypilot.car.fisker.values_ext import FiskerSafetyFlagsSP as F
     CP = CarInterface.get_non_essential_params(CAR.FISKER_OCEAN)
     CP_SP = CarInterface.get_non_essential_params_sp(CP, CAR.FISKER_OCEAN)
-    _initialize_fisker(CP, CP_SP, {"FiskerBasicCruise": 1, **params})
+    _initialize_fisker(CP, CP_SP, {"FiskerBasicCruise": "1", **{k: str(v) for k, v in params.items()}})
     p = CP_SP.safetyParam
     assert p & F.VCU_BASIC_CRUISE
     assert ((p >> F.META_UNIT_SHIFT) & 3, (p >> F.META_SIDE_SHIFT) & 3, (p >> F.META_COUNTRY_SHIFT) & 0x3FF) == expected

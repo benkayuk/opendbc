@@ -11,6 +11,7 @@ from opendbc.can import CANPacker, CANParser
 from opendbc.can.dbc import DBC as DBCFile
 from opendbc.car import structs
 from opendbc.car.fisker import carcontroller, fiskercan
+from opendbc.car.fisker.carstate import CarState
 from opendbc.car.fisker.fiskercan import FiskerCAN
 from opendbc.car.fisker.interface import CarInterface
 from opendbc.car.fisker.values import CANBUS, CAR, ICC_0x35B_OVERRIDES, ICC_0x35B_PASSTHROUGH
@@ -36,6 +37,7 @@ def _controller_sends(icc_frames):
   CP = CarInterface.get_non_essential_params(CAR.FISKER_OCEAN)
   CP_SP = CarInterface.get_non_essential_params_sp(CP, CAR.FISKER_OCEAN)
   CI = CarInterface(CP, CP_SP)
+  assert isinstance(CI.CS, CarState)
   CI.CS.icc_0x35b_frames = icc_frames
   _, can_sends = CI.apply(structs.CarControl().as_reader(), structs.CarControlSP(), 0)
   return [msg for msg in can_sends if msg[0] == 0x35B]

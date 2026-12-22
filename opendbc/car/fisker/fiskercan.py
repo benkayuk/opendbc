@@ -126,7 +126,7 @@ class FiskerCAN:
     buf = bytearray(data)
     buf[0] = 0
     buf[1] = (buf[1] & 0xF0) | (counter & 0xF)
-    buf[0] = fisker_plain_checksum(addr, buf)
+    buf[0] = fisker_plain_checksum(addr, bytes(buf))
     return addr, bytes(buf), bus
 
   # 0x121 has its AliveCounter in the same place (11|4)

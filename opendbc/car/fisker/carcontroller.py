@@ -15,7 +15,8 @@ from opendbc.car.fisker.values import (ANGLE_OVERRIDE_AUTO_RELEASE_MAX, ANGLE_OV
                                         ANGLE_OVERRIDE_RELEASE_DEG, ANGLE_OVERRIDE_WINDOW,
                                         CarControllerParams, ICC_0x35B_OVERRIDES, OVERRIDE_RELEASE_TORQUE,
                                         QUICK_RESUME_BLEND_FRAMES, RELEASE_RAMP_FRAMES, RELEASE_RAMP_MAX_TORQUE,
-                                        RESUME_BLEND_FRAMES, RESUME_HOLD_TORQUE, SETTLE_ANGLE_STEP, SETTLE_MAX_TICKS, SPOOF_ADOPT_TIMEOUT_FRAMES, SPOOF_RETRY_FRAMES,
+                                        RESUME_BLEND_FRAMES, RESUME_HOLD_TORQUE, SETTLE_ANGLE_STEP, SETTLE_MAX_TICKS, SPOOF_ADOPT_TIMEOUT_FRAMES,
+                                        SPOOF_RETRY_FRAMES,
                                         STANDSTILL_PAUSE_SPEED,
                                         STEER_BIAS_GAIN, STEER_BIAS_MAX, STEER_BIAS_MAX_ANGLE,
                                         STEER_BIAS_MAX_ERROR, STEER_BIAS_MAX_RATE, STEER_BIAS_MIN_SPEED,
@@ -326,11 +327,11 @@ class CarController(CarControllerBase):
   def _learn_steer_bias(self, measured_deg: float) -> None:
     """Integrate the gap between the angle meant for the wheel last tick and where it is now,
     only after a second of steady active steering on a near-straight, slowly moving command."""
-    hist = self._bias_intended
-    if self._bias_steady_ticks < STEER_BIAS_SETTLE_TICKS or len(hist) < hist.maxlen:
+    history = self._bias_intended
+    if self._bias_steady_ticks < STEER_BIAS_SETTLE_TICKS or len(history) != history.maxlen:
       return
-    intended = hist[-1]
-    rate = abs(intended - hist[0]) / ((len(hist) - 1) * DT_CTRL)
+    intended = history[-1]
+    rate = abs(intended - history[0]) / ((len(history) - 1) * DT_CTRL)
     err = intended - measured_deg
     if abs(intended) > STEER_BIAS_MAX_ANGLE or rate > STEER_BIAS_MAX_RATE or abs(err) > STEER_BIAS_MAX_ERROR:
       return

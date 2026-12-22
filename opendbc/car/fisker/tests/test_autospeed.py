@@ -199,6 +199,7 @@ class TestAutospeedCandidates(unittest.TestCase):
     for _ in range(300):
       a.update(True, True, -1.0, 0.5)
     out = [a.update(True, False, -1.0, 0.5) for _ in range(5)]
+    assert out[0] is not None
     self.assertAlmostEqual(out[0], -1.0 + STEP, msg="switched off (active=False): back to the Hydra's at the jerk limit")
 
   def test_candidates_in_the_standstill_wait(self):

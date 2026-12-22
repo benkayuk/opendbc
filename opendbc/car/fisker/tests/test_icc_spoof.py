@@ -9,6 +9,7 @@ ICCACCFuncTyp to 2.
 """
 
 import unittest
+from typing import Any
 from unittest.mock import patch
 
 from opendbc.can import CANPacker
@@ -434,6 +435,8 @@ class TestWaitForAdas(unittest.TestCase):
     assert not self._takeover_ready(steady_frames=TAKEOVER_STEADY_FRAMES - 1)
 
   def test_no_takeover_while_the_car_or_driver_is_busy(self):
-    for busy in ({"brake": 1}, {"angle": 15.}, {"angle": -15.}, {"accel": -2.}, {"gear": 2}, {"acc": 3}, {"facm": 4}, {"eps": 2}, {"can_valid": False}):
+    cases: tuple[dict[str, Any], ...] = ({"brake": 1}, {"angle": 15.}, {"angle": -15.}, {"accel": -2.},
+                                         {"gear": 2}, {"acc": 3}, {"facm": 4}, {"eps": 2}, {"can_valid": False})
+    for busy in cases:
       with self.subTest(busy):
         assert not self._takeover_ready(**busy)
