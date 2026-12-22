@@ -13,7 +13,7 @@ from collections.abc import Callable
 from opendbc.car import structs
 from opendbc.car.can_definitions import CanRecvCallable, CanSendCallable
 from opendbc.car.chrysler.values import ChryslerFlags
-from opendbc.car.fisker.values import FiskerSafetyFlags
+from opendbc.car.fisker.values import CarControllerParams as FiskerCarControllerParams, FiskerSafetyFlags
 from opendbc.car.ford.values import FordFlags
 from opendbc.car.gm.values import GMFlags
 from opendbc.car.honda.values import HondaFlags
@@ -220,11 +220,15 @@ def _initialize_fisker(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params
       CP_SP.flags |= FiskerFlagsSP.VCU_BASIC_CRUISE.value
       CP_SP.safetyParam |= FiskerSafetyFlagsSP.VCU_BASIC_CRUISE
 
-    # FiskerStopAssist: default '0' (off). With the car's own ACC driving, slow for a stop sunnypilot's model
-    # predicts by lowering the ACC's request; panda only accepts that with the flag in the main safety param.
-    if int(params_dict.get("FiskerStopAssist", 0)) == 1 and not CP.openpilotLongitudinalControl:
-      CP_SP.flags |= FiskerFlagsSP.STOP_ASSIST.value
-      CP.safetyConfigs[0].safetyParam |= FiskerSafetyFlags.STOP_ASSIST.value
+    # Autospeed: sunnypilot can do the longitudinal control (openpilot 1.0's Autospeed) with the car's ACC running
+    # underneath: its 0x121 request is swapped for sunnypilot's (car/fisker/autospeed.py), which panda only accepts
+    # with the flag in the main safety param. Always set up, so FiskerAutospeed (default '0', off: the car's own ACC
+    # controls the speed) switches it live, even while driving: card reads it at 10 Hz into CarState.autospeed_on.
+    CP.openpilotLongitudinalControl = True
+    CP.longitudinalActuatorDelay = 0.30
+    CP.stopAccel = FiskerCarControllerParams.AUTOSPEED_STOP_ACCEL   # hold like the car's ACC does, with 0x121 alone
+    CP_SP.flags |= FiskerFlagsSP.AUTOSPEED.value
+    CP.safetyConfigs[0].safetyParam |= FiskerSafetyFlags.AUTOSPEED.value
 
     # The head unit's map metadata (ICC_0x362), which the ADAS reads the unit of speed-limit
     # signs from, is blank on UK cars (km/h, no country), so 30 mph signs set ACC to 30 km/h.

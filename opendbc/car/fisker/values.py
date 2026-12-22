@@ -106,33 +106,25 @@ class CarControllerParams:
   # accelerating at ~1.5 m/s2 for ~0.6 s, 0.4-0.6 above our request (which had peaked at +1.29), most
   # likely tripping an actual-vs-requested acceleration plausibility check. Panda enforces the same cap
   # (FISKER_ACCEL_MAX in safety/modes/fisker.h).
-  ACCEL_MAX = 1.0                         # m/s²
+  # Raised to 1.5 (Dec 21, Ben asked): with Autospeed the car's own ACC keeps running underneath, and on route
+  # 0000008d it asked for +1.5 m/s2 again and again (its own ceiling), so the car takes 1.5 from its ACC.
+  ACCEL_MAX = 1.5                         # m/s²
   ACCEL_MIN = -3.5                        # m/s²
 
   # 0x121 ADAS_LgtCtrl_AccelReq scale: 0.0004882 m/s²/LSB, offset -16
   ACCEL_SCALE = 0.0004882
   ACCEL_OFFSET = -16.0
 
-  # Stop assist (FiskerStopAssist): the car's own ACC keeps driving and the port only lowers its 0x121
-  # request when sunnypilot's model predicts a stop. See stop_assist.py and fisker_stop_assist_modify in
-  # safety/modes/fisker.h, which forwards the ACC's own frame unless ours asks for less, by at most
-  # 0.1 m/s² more per frame, down to -2.0.
-  STOP_ASSIST_ACCEL_MIN = -1.5            # m/s², the most braking it asks for
-  STOP_ASSIST_JERK_DOWN = 2.5             # m/s³ going onto the stop
-  STOP_ASSIST_JERK_UP = 1.5               # m/s³ handing back to the ACC's own request
-  STOP_ASSIST_MIN_SPEED = 15 / 3.6        # m/s: a stop starts above this...
-  STOP_ASSIST_MAX_SPEED = 80 / 3.6        # ...and below this
-  STOP_ASSIST_HANDOFF_SPEED = 12 / 3.6    # m/s: below it the driver brakes to stop, and it no longer lets go by itself
+  # Autospeed (FiskerAutospeed): sunnypilot's acceleration in place of the car's own ACC request. See autospeed.py
+  # and fisker_autospeed_modify in safety/modes/fisker.h, which takes ours within ACCEL_MIN..ACCEL_MAX and at most
+  # 0.1 m/s² from the last request per frame.
+  AUTOSPEED_JERK = 5.0                    # m/s³ handing over between the ACC's request and sunnypilot's, both ways
+  AUTOSPEED_STOP_ACCEL = -0.4            # m/s² held at a standstill (the ACC holds with about -0.3; route 00000028 seg 8)
 
 
 class FiskerSafetyFlags(IntFlag):
-  LONG_CONTROL = 1
   SECOC = 2
-  STOP_ASSIST = 4    # fisker.h FISKER_FLAG_STOP_ASSIST: accept 0x121 candidates (0x521) to lower the ACC's request
-
-
-class FiskerFlags(IntFlag):
-  LONG_CONTROL = 1
+  AUTOSPEED = 4    # fisker.h FISKER_FLAG_AUTOSPEED: accept 0x121 candidates (0x521) in place of the ACC's request
 
 
 # SecOC-protected message IDs on ADASBUS (from DBC scan).

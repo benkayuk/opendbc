@@ -10,7 +10,7 @@ from opendbc.car.lateral import apply_std_steer_angle_limits
 
 from opendbc.car.fisker.fiskercan import FiskerCAN
 from opendbc.car.fisker.secoc import stamp_secoc, stamp_secoc_many, sync_mac
-from opendbc.car.fisker.stop_assist import StopAssist
+from opendbc.car.fisker.autospeed import Autospeed
 from opendbc.car.fisker.values import (ANGLE_OVERRIDE_AUTO_RELEASE_MAX, ANGLE_OVERRIDE_DEG, ANGLE_OVERRIDE_HANDS_OFF_FRAMES,
                                         ANGLE_OVERRIDE_RELEASE_DEG, ANGLE_OVERRIDE_WINDOW,
                                         CarControllerParams, ICC_0x35B_OVERRIDES, OVERRIDE_RELEASE_TORQUE,
@@ -69,9 +69,12 @@ REMOTE_POLL_FRAMES = 10  # re-read the enable gate at ~10 Hz (100 Hz loop)
 # candidate and then rejects it: nothing is ever transmitted there.
 LAT_CANDIDATE_ADDR = 0x5D0   # carries an 0x1D0 payload; panda-internal (never on a real bus)
 LAT_CANDIDATE_BUS = 1        # addressed to the MRR link; panda rejects it after buffering
-# Stop assist: the same scheme for the Hydra's 0x121, to lower its accel request (stop_assist.py)
+# Autospeed: the same scheme for the Hydra's 0x121, to put sunnypilot's acceleration in its place (autospeed.py)
 ACCEL_CANDIDATE_ADDR = 0x521
+AUTOSPEED_ON_ADDR = 0x614    # Autospeed switched on, to the panda at 10 Hz on LAT_CANDIDATE_BUS (rejected, never sent)
+ACC_STANDSTILL = 5           # ADAS_Sts_ACC_ICC: holding at a standstill, waiting for the driver to resume
 ACC_ACTIVE = 3               # ADAS_Sts_ACC_ICC Active (not Override, not standstill)
+ACC_GO_PROMPT = 11          # ADAS_Sts_ACC_ICC Standstill_GoNotification: stopped, asking the driver to move off
 # The window has to cover the whole round trip: OEM frame -> panda -> pandad -> card ->
 # sendcan -> panda. Candidate k is used ~(10*k - latency) ms after it reaches panda, and
 # panda only uses candidates younger than FISKER_CAND_FRESH_US (60 ms). Upstream's -1..+3
@@ -197,20 +200,12 @@ class CarController(CarControllerBase):
     # Snap-once (not continuous-mirror) is essential: mirroring OEM every tick emits a
     # DUPLICATE whenever our 100 Hz read phase catches the same OEM frame twice, which
     # the EPS rejects. Re-snap on a GW Reset boundary (counter restarts there). 0x1D0 and
-    # 0x121 share the index (same 100 Hz restart), so the longitudinal path uses it too.
     self.secoc_window_ctr = 0
     self.was_tx_secoc_prev = False  # rising edge of "transmitting any SecOC PDU" -> seed counter
     self.secoc_reset_prev = None    # GW reset change while transmitting -> re-seed to the new window
 
     self.secoc_key_verified = False
     self.secoc_warn_logged = False
-
-    # Once openpilot has been long-active at least once, keep the ADAS heartbeat going for
-    # the rest of the drive. If we go silent between engagements the ESP loses our 0x118 AEB
-    # state (falls into "AEB unavailable" fault) and the VCU's E2E AliveCounter validator
-    # rejects our first re-engage frames as out-of-sequence — surfacing as "ADAS error,
-    # emergency brake unavailable" on the cluster and a cruise fault in openpilot.
-    self.long_ever_active = False
 
     # "We ARE OEM" AliveCounter substitution: every OEM 0x1D0/0x1C0 tick that panda
     # blocks, we transmit a frame with the SAME AliveCounter that OEM would have sent —
@@ -307,9 +302,9 @@ class CarController(CarControllerBase):
     self._remote_poll_frame = -REMOTE_POLL_FRAMES  # force a poll on the first tick
     self._remote_active = False      # the phone's angle is the one commanded this tick
 
-    # FiskerStopAssist: lower the car's own ACC request for a stop the driving model predicts (stop_assist.py)
-    self.stop_assist_enabled = bool(CP_SP.flags & FiskerFlagsSP.STOP_ASSIST) and not CP.openpilotLongitudinalControl
-    self.stop_assist = StopAssist()
+    # FiskerAutospeed: sunnypilot's acceleration in place of the car's own ACC request (autospeed.py)
+    self.autospeed_enabled = bool(CP_SP.flags & FiskerFlagsSP.AUTOSPEED)
+    self.autospeed = Autospeed()
 
   def _maybe_verify_key(self, CS) -> None:
     """Verify the stored SecOC key against the GW sync MAC once at startup."""
@@ -409,19 +404,22 @@ class CarController(CarControllerBase):
     self._remote_active = True
     return remote_angle
 
-  def _stop_assist(self, CC, CC_SP, CS, secoc_ok: bool, trip: int, reset: int, can_sends: list) -> None:
+  def _autospeed(self, CC, CS, secoc_ok: bool, trip: int, reset: int, can_sends: list) -> None:
     hydra = CS.hydra_121
-    # CC.enabled: sunnypilot itself engaged. The car's ACC stays on when sunnypilot can't engage or disengages
-    # for a fault (this port never cancels it), and stop assist mustn't act then.
-    allowed = (secoc_ok and CC.enabled and CS.out.cruiseState.enabled and CS.acc_state == ACC_ACTIVE and hydra.valid and
-               not CS.out.gasPressed and not CS.out.brakePressed)
-    request = CC_SP.stopAssist if CC_SP is not None else None
-    stop_accel = self.stop_assist.update(allowed, bool(request is not None and request.active),
-                                         float(request.accel) if request is not None else 0.0, hydra.accel, CS.out.vEgo)
-    CS.stop_assist_state = self.stop_assist.state
-    if stop_accel is None:
+    # The car's ACC stays on when sunnypilot can't engage or disengages for a fault (this port never cancels it):
+    # then CC.longActive is False and the request goes back to the Hydra's own.
+    allowed = (secoc_ok and CS.out.cruiseState.enabled and CS.acc_state in (ACC_ACTIVE, ACC_STANDSTILL, ACC_GO_PROMPT) and hydra.valid and
+               not CS.hydra_emergency and not CS.out.gasPressed and not CS.out.brakePressed)
+    # switched off (FiskerAutospeed, live) it hands back to the Hydra's request at AUTOSPEED_JERK, as when sunnypilot
+    # stops controlling the speed, and takes over the same way when switched on
+    accel = self.autospeed.update(allowed, CC.longActive and CS.autospeed_on, float(CC.actuators.accel), hydra.accel)
+    CS.autospeed_state = self.autospeed.state
+    # tell the panda Autospeed is switched on (10 Hz), so a short South press stays sunnypilot's (fisker_hold_south)
+    if CS.autospeed_on and self.frame % 10 == 0:
+      can_sends.append((AUTOSPEED_ON_ADDR, bytes(8), LAT_CANDIDATE_BUS))
+    if accel is None:
       return
-    accel_base = self.fcan.create_accel_command(stop_accel, True, 0)
+    accel_base = self.fcan.create_accel_command(accel, True, 0)
     cands = lat_candidates(hydra.full_ctr, hydra.alive, oem_reset_value(reset, hydra.reset_flag))
     frames = [(self.fcan.accel_command_with_alive(accel_base, alive_k)[1], trip, reset_k, secoc_k)
               for secoc_k, alive_k, reset_k in cands]
@@ -447,18 +445,6 @@ class CarController(CarControllerBase):
     # SecOC + alive counters are seeded-once-at-block then free-run — see the block
     # right before the lateral TX below (and __init__ for the policy rationale).
 
-    # E2E AliveCounter (byte1 low nibble): 0..14 counter, +1 per frame, never 15 (15 is
-    # the E2E invalid sentinel — DBC range [0|14]). For LATERAL (0x1D0/0x1C0) we track
-    # per-PDU below so we can align to OEM's most recent bus-2 value at every engage
-    # transition — that way our first re-engage frame is (OEM_last + 1), exactly what EPS
-    # expects. If we free-ran with self.frame%15 through disengaged periods, EPS's
-    # last-accepted-from-OEM would diverge from our next-transmit and the first re-engage
-    # frame would be rejected (surfaces as an LKA fault / "ADAS error" on cluster and
-    # MADS auto-off). The longitudinal path (0x121/0x117/0x118, alpha_long only) still
-    # uses the free-running counter for now — same alignment could help there too but is
-    # scoped separately.
-    alive = self.frame % 15
-
     # ---- Lateral (steering angle 0x1D0 + activation 0x1C0 @ 100 Hz) ----
     # Lateral TX is driven by MADS, NOT by cruise. In ACC-only mode (RiBtnNorth engaged
     # ACC without arming MADS) openpilot stays transparent on the lateral path so the
@@ -468,7 +454,7 @@ class CarController(CarControllerBase):
     # thinks LKA has become unavailable because its 0x1D0 never reaches bus 0.
     #
     # Engagement variables:
-    #   `engaged`     – ACC OR MADS. Gates the long path + SecOC window-counter housekeeping.
+    #   `engaged`     – ACC OR MADS.
     #   `lat_engaged` – MADS only. Gates the lateral TX (0x1D0 + 0x1C0) and the
     #                   OEM-counter seeding (which only matters when we're about to start
     #                   transmitting). Rising edge of lat_engaged is the moment we snap
@@ -800,8 +786,7 @@ class CarController(CarControllerBase):
     # AFTER the GW_Syn_All reset (CMP showed oursResetBits flip a tick before OEM's),
     # so at the GW_Syn_All edge carstate's OEM wire is still the stale pre-restart
     # value — re-snapping to it yanked our counter ~25 backward -> EPS replay abort.
-    long_txing = self.CP.openpilotLongitudinalControl and (engaged or self.long_ever_active)
-    txing_secoc = tx_lateral or long_txing
+    txing_secoc = tx_lateral
     if txing_secoc:
       if not self.was_tx_secoc_prev:
         # Block moment: seed the full per-window counter from OEM's current value.
@@ -894,62 +879,12 @@ class CarController(CarControllerBase):
       #   can_sends.append(self.fcan.create_eps_spoof_0x1c2(CS.eps_1c2_values))
       #   self.last_spoofed_eps_1c2_alive = CS.eps_1c2_alive
 
-    # ---- Stop assist (0x121 candidates as 0x521 on bus 1 @ 100 Hz) ----
-    # The car's own ACC keeps driving; while sunnypilot's model predicts a stop we ask for less acceleration
-    # than it does (stop_assist.py). Like 0x1D0, a window of signed candidates around the ACC's own counters,
-    # and panda puts the matching one in place of its 0x121 only if it asks for less (fisker_stop_assist_modify).
-    if self.stop_assist_enabled:
-      self._stop_assist(CC, CC_SP, CS, secoc_ok, trip, reset, can_sends)
-
-    # ---- Longitudinal (accel 0x121 + status 0x117/0x118 @ 100 Hz) ----
-    # Same architecture as lateral (see comment above): send the whole triple across the
-    # WHOLE engaged window so the VCU/ESP never see the ADAS heartbeat vanish. Content
-    # modulates on state:
-    #   engaged + long_active + not gas_override: Sts=Active(3) + Typ=ACC(1), AccelVld=1,
-    #                                             AccelReq = openpilot's commanded accel
-    #   engaged + gas_override:                    Sts=Active(3) + Typ=ACC(1), AccelVld=1,
-    #                                             AccelReq = 0 (yield to driver pedal —
-    #                                             the VCU arbitrates pedal vs request)
-    #   engaged + !long_active:                    Sts=Active(3) + Typ=ACC(1) but
-    #                                             AccelVld=0 (idle heartbeat)
-    #   !engaged:                                   frames not sent (nothing on bus 2 to
-    #                                             forward on this trim, but if the OEM
-    #                                             ADAS SW is ever restored it will get
-    #                                             through and Sts=Off/Typ=Not_Active)
-    #
-    # NOTE: the CC->ACC transition is a value change (Sts 0->3) INSIDE this continuous
-    # stream — it is not a one-shot event message. The VCU is designed to hand accel
-    # control to the ADAS the moment it sees Sts=Active + Typ=ACC on 0x117.
-    if self.CP.openpilotLongitudinalControl:
-      long_active = CC.longActive and secoc_ok
-      gas_override = CS.out.gasPressed         # driver commanding accel via pedal
-      accel_active = long_active and not gas_override
-      accel = 0.0 if not accel_active else float(np.clip(actuators.accel,
-                                                          self.params.ACCEL_MIN,
-                                                          self.params.ACCEL_MAX))
-      if long_active:
-        self.long_ever_active = True
-
-      # Continue sending the ADAS heartbeat once we've ever been active, so the AliveCounter
-      # never has a gap and the ESP never sees 0x118 (AEB state) disappear. Idle values
-      # (long_active=False -> Sts=Off, AccelVld=Init) mimic what a real ADAS would publish
-      # when powered but not commanding.
-      # Braking authorization: VCU-side ACC deceleration requires ADAS_LgtCtrl_Typ=TJA/ICA
-      # (= value 2, ACC_Stop_and_Go). That's set inside create_long_status when long_active
-      # is True — no per-frame gating needed here. ISA_CutOffReq is a separate Speed-Limit
-      # mechanism that requires driver-activated Speed Limiter mode; not the path openpilot
-      # needs.
-
-      if engaged or self.long_ever_active:
-        # 0x121 accel command (SecOC)
-        accel_msg = self.fcan.create_accel_command(accel, accel_active, alive)
-        can_sends.append(self._stamp(accel_msg, ACCEL_CAN_ID, trip, reset, self.secoc_window_ctr))
-
-        # 0x117 status + 0x118 ESP handshake (plain E2E, no SecOC)
-        can_sends.append(self.fcan.create_long_status(long_active, gas_override,
-                                                       gear_req=0, counter=alive))
-        can_sends.append(self.fcan.create_long_esp_handshake(long_active, gas_override,
-                                                              counter=alive))
+    # ---- Autospeed (0x121 candidates as 0x521 on bus 1 @ 100 Hz) ----
+    # sunnypilot controls the speed with the car's own ACC running underneath (autospeed.py). Like 0x1D0, a window of
+    # signed candidates around the ACC's own counters, and panda puts the matching one in place of its 0x121
+    # (fisker_autospeed_modify).
+    if self.autospeed_enabled:
+      self._autospeed(CC, CS, secoc_ok, trip, reset, can_sends)
 
     # ---- ICC SVS / BSD / APA settings (0x35B, ICC on bus 0 -> ADAS module on bus 2) ----
     # Optional: only relayed when ICC_0x35B_OVERRIDES has entries. Panda blocks the ICC's own

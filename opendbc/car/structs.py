@@ -144,14 +144,6 @@ class CarControlSP:
   leadOne: 'LeadData' = field(default_factory=lambda: LeadData())
   leadTwo: 'LeadData' = field(default_factory=lambda: LeadData())
   intelligentCruiseButtonManagement: 'IntelligentCruiseButtonManagement' = field(default_factory=lambda: IntelligentCruiseButtonManagement())
-  stopAssist: 'CarControlSP.StopAssist' = field(default_factory=lambda: CarControlSP.StopAssist())
-
-  @auto_dataclass
-  class StopAssist:
-    # the driving model predicts a stop ahead, for ports where the car's own ACC drives and the port can only
-    # lower its request (Fisker)
-    active: bool = auto_field()
-    accel: float = auto_field()  # m/s², the model's desired acceleration
 
   @auto_dataclass
   class Param:
@@ -176,12 +168,13 @@ class CarStateSP:
   speedLimit: float = auto_field()
   routeTurn: 'CarStateSP.RouteTurn' = field(default_factory=lambda: CarStateSP.RouteTurn())
   steeringYielded: bool = auto_field()  # lateral engaged, but the port has stopped steering and left the wheel to the driver
-  stopAssist: 'CarStateSP.StopAssistState' = field(default_factory=lambda: CarStateSP.StopAssistState.off)
+  autospeed: 'CarStateSP.AutospeedState' = field(default_factory=lambda: CarStateSP.AutospeedState.off)
+  autospeedEnabled: bool = auto_field()  # Fisker: Autospeed switched on (FiskerAutospeed); off, the car's own ACC drives
 
-  class StopAssistState(StrEnum):
-    off = auto()
-    slowing = auto()      # lowering the car's own ACC request for a predicted stop
-    brakeToStop = auto()  # still slowing, the driver should brake to finish the stop
+  class AutospeedState(StrEnum):
+    off = auto()          # the car's own ACC request goes to the car
+    active = auto()       # sunnypilot's acceleration goes in place of the car's own ACC request (Fisker)
+    brakeToStop = auto()  # unused since Autospeed stops and holds the car itself
 
   @auto_dataclass
   class RouteTurn:

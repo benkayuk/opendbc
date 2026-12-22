@@ -181,7 +181,7 @@ EPS_0x1C2_SIGNALS = (
 
 
 class Secoc121Counter:
-  """The Hydra's own ADAS_0x121 (ACC accel request) for stop assist: its request, and the counters the carcontroller
+  """The Hydra's own ADAS_0x121 (ACC accel request) for Autospeed: its request, and the counters the carcontroller
   stamps its candidates for. The full SecOC counter is rebuilt like 0x1D0's in CarState.update: wire wraps
   counted within a window, which restarts when the frame's own reset flag changes."""
   STALE_FRAMES = 5  # carstate updates without a frame (50 ms) before the request no longer counts
@@ -219,16 +219,24 @@ class Secoc121Counter:
     self.valid = self._vld and self._missing < self.STALE_FRAMES
 
 
+EMERGENCY_HOLD_FRAMES = 100   # carstate updates (1 s) the Hydra's own 0x121 keeps after an emergency request
+
+
 class CarState(CarStateBase):
   def __init__(self, CP, CP_SP):
     super().__init__(CP, CP_SP)
+    self.accel_sensor = 0.0  # YRS_LgtAcce in m/s^2: feels the slope too, so not aEgo
     # FiskerBasicCruise: the VCU's basic cruise also counts (cars without ACC coded)
     self.vcu_basic_cruise = bool(CP_SP.flags & FiskerFlagsSP.VCU_BASIC_CRUISE)
-    # FiskerStopAssist: the Hydra's 0x121 is parsed for stop_assist.py, which the carcontroller runs and reports here
-    self.stop_assist = bool(CP_SP.flags & FiskerFlagsSP.STOP_ASSIST)
+    # FiskerAutospeed: the Hydra's 0x121 and 0x118 are parsed for autospeed.py, which the carcontroller runs and
+    # reports here
+    self.autospeed = bool(CP_SP.flags & FiskerFlagsSP.AUTOSPEED)
+    self.autospeed_on = False      # FiskerAutospeed, set live by card (10 Hz): off, the car's own ACC drives
     self.hydra_121 = Secoc121Counter()
+    self.hydra_emergency = False   # an AEB, pre-fill, brake-jerk or brake-assist request on 0x118 in the last second
+    self._emergency_frames = 0
     self.acc_state = 0
-    self.stop_assist_state = structs.CarStateSP.StopAssistState.off
+    self.autospeed_state = structs.CarStateSP.AutospeedState.off
     # The gateway mirrors the body/HMI signals (gear, pedal, doors, seatbelt,
     # blinkers, MFSS buttons) onto ADASBUS, so the port reads everything from
     # a single bus (Bus.pt = ADASBUS). No IBUS1 tap is required.
@@ -336,6 +344,8 @@ class CarState(CarStateBase):
 
     # Button state edge detection
     self._prev_button_state = {sig: 0 for sig in BUTTON_SIGNAL_TO_TYPE}
+    self._south_prev = 0
+    self._south_short = False  # the current South press hasn't turned long
 
     # The next turn on the head unit's guided route (adasis.py)
     self.route_turn = RouteTurnTracker()
@@ -385,7 +395,7 @@ class CarState(CarStateBase):
     """Nothing for the car's own driver assistance to do, so the takeover's ~35 ms bus cut can't interrupt it
     (values.TAKEOVER_STEADY_FRAMES): no braking, the wheel near straight, and no ACC, lane keeping or collision warning."""
     return (ret.gearShifter in (GearShifter.drive, GearShifter.eco, GearShifter.sport) and not ret.standstill and not ret.brakePressed and
-            ret.aEgo > TAKEOVER_MIN_ACCEL and abs(ret.steeringAngleDeg) < TAKEOVER_MAX_STEER_ANGLE and
+            self.accel_sensor > TAKEOVER_MIN_ACCEL and abs(ret.steeringAngleDeg) < TAKEOVER_MAX_STEER_ANGLE and
             not ret.cruiseState.enabled and self.eps_lat_sts != 2 and facm_sts not in FACM_ACTIVE_STATES)
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
@@ -417,8 +427,10 @@ class CarState(CarStateBase):
     # ---- IMU ----
     yrs112 = cp_pt.vl["YRS_0x112"]
     ret.yawRate = yrs112["YRS_YawRate"] * CV.DEG_TO_RAD
-    # YRS_LgtAcce is g; convert to m/s^2 via gravity
-    ret.aEgo = cp_pt.vl["YRS_0x113"]["YRS_LgtAcce"] * 9.81
+    # aEgo stays the wheel-speed one from update_speed_kf above. YRS_LgtAcce (the accelerometer) also feels the
+    # slope: uphill it read about +0.2 m/s^2 while the car was slowing (route 0000008d), which would push
+    # sunnypilot's longitudinal correction (a_target - aEgo) the wrong way. The takeover gate keeps using it.
+    self.accel_sensor = cp_pt.vl["YRS_0x113"]["YRS_LgtAcce"] * 9.81
 
     # ---- Steering ----
     eps_ang = cp_pt.vl["EPS_0x1C2"]
@@ -666,13 +678,23 @@ class CarState(CarStateBase):
 
     ret.cruiseState.enabled = adas_enabled or vcu_enabled
     ret.cruiseState.available = adas_available or vcu_available
-    ret.cruiseState.standstill = cc_state in (5, 6, 11)
+    # With Autospeed, sunnypilot moves off from the ADAS's standstill wait (5) and its "go" prompt (11) itself
+    # (autospeed.py): on route 0000008e the ADAS went 3 -> 5 -> 11 within 40 ms of stopping, longitudinal control
+    # still active (ADAS_LgtCtrl_Sts 3)
+    ret.cruiseState.standstill = cc_state in ((6,) if self.autospeed and self.autospeed_on else (5, 6, 11))
     ret.cruiseState.speed = vcu_cc_speed if use_vcu else cc_speed
     ret.cruiseState.speedCluster = ret.cruiseState.speed
     self.acc_state = cc_state
     self.steady_frames = self.steady_frames + 1 if self.driving_steadily(ret, int(adas313["ADAS_FACM_Sts"])) else 0
-    if self.stop_assist:
+    if self.autospeed:
       self.hydra_121.update(get_new_frames(cp_cam, "ADAS_0x121"))
+      # the same requests panda hands the car its own 0x121 back on (fisker_track_emergency)
+      for f in get_new_frames(cp_cam, "ADAS_0x118"):
+        if (int(f["ADAS_HBAReq"]) != 0 or int(f["ADAS_JerkReq"]) == 1 or int(f["ADAS_BrkPrefillReq"]) == 1 or
+            int(f["ADAS_AEB_ActvTyp"]) != 0):
+          self._emergency_frames = EMERGENCY_HOLD_FRAMES
+      self.hydra_emergency = self._emergency_frames > 0
+      self._emergency_frames = max(self._emergency_frames - 1, 0)
 
     # ---- Buttons (MFSS) ----
     # Edge-detect per signal with a signal-specific "is pressed" predicate so that e.g.
@@ -723,6 +745,20 @@ class CarState(CarStateBase):
           self._east_toggle = False
           self._east_slow = False
       self._prev_button_state[sig] = cur
+
+    # Autospeed: a short press of South is sunnypilot's following distance (personality), reported once the press
+    # ends without turning long. The panda then keeps it from the car's ACC gap (fisker_hold_south).
+    if self.autospeed and self.autospeed_on:
+      south = int(mfs["MFS_RiBtnSouth"])
+      if south == 1 and self._south_prev == 0:
+        self._south_short = True
+      elif south not in (0, 1):
+        self._south_short = False
+      elif south == 0 and self._south_prev != 0 and self._south_short:
+        self._south_short = False
+        button_events += [structs.CarState.ButtonEvent(pressed=True, type=ButtonType.gapAdjustCruise),
+                          structs.CarState.ButtonEvent(pressed=False, type=ButtonType.gapAdjustCruise)]
+      self._south_prev = south
     ret.buttonEvents = button_events
 
     # Right roller press: the car resumes ACC at its last set speed, or the panda cancels it (fisker_roll_resume). Like
@@ -809,7 +845,8 @@ class CarState(CarStateBase):
                            get_new_frames(cp_pt, "ICC_0x361"))
     ret_sp.routeTurn = self.route_turn.next_turn()
     ret_sp.steeringYielded = self.steering_yielded
-    ret_sp.stopAssist = self.stop_assist_state
+    ret_sp.autospeed = self.autospeed_state
+    ret_sp.autospeedEnabled = self.autospeed and self.autospeed_on
 
     # ---- SecOC sync (GW_Syn_All 0x20) ----
     # Trip counter = 2 bytes BE, Reset counter = 3 bytes BE, MAC = 3 bytes.
@@ -882,10 +919,11 @@ class CarState(CarStateBase):
       ("ADAS_0x1C0", 100),  # ADAS_1C0_AliveCounter
       ("ADAS_0x1D0", 100),  # ADAS_1D0_AliveCounter + ADAS_1D0_SSecOC_Fresh_Byte0
     ]
-    if CP_SP.flags & FiskerFlagsSP.STOP_ASSIST:
-      # The Hydra's accel request + counters for stop assist. No rate check: a missing 0x121 only pauses stop
-      # assist (Secoc121Counter.valid), it mustn't be a CAN error.
+    if CP_SP.flags & FiskerFlagsSP.AUTOSPEED:
+      # The Hydra's accel request + counters, and its AEB requests, for Autospeed. No rate check: a missing 0x121
+      # only pauses Autospeed (Secoc121Counter.valid), it mustn't be a CAN error.
       cam_msgs.append(("ADAS_0x121", float('nan')))
+      cam_msgs.append(("ADAS_0x118", float('nan')))
     return {
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_msgs, CANBUS.pt),
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], cam_msgs, CANBUS.cam),

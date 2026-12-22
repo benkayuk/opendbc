@@ -18,7 +18,6 @@ typedef struct {
 // and every decision must come out the same, so nothing here may be shared between them.
 // Too big for the copies' MPU region, so it sits next to it, picked by current_copy.
 typedef struct {
-  bool longitudinal;
   uint32_t icc_settings_tx_last;
   uint32_t icc_0x35b_tx_last;
   bool icc_0x35b_tx_seen;
@@ -28,7 +27,11 @@ typedef struct {
   bool vcu_basic_cruise;
   int adas_cc_state;
   int vcu_cc_state;
-  bool stop_assist;
+  bool autospeed;
+  bool autospeed_on_seen;
+  uint32_t autospeed_on_last;  // last "Autospeed switched on" frame (0x614 on bus 1), 10 Hz while it is
+  uint32_t emergency_last;  // last Hydra 0x118 with an AEB, pre-fill, brake-jerk or HBA request
+  bool emergency_seen;
   FiskerCandidate accel_cand[64][FISKER_CAND_SLOTS];
   uint32_t accel_cand_last_rx;
   int accel_last_fwd;  // raw accel of the last 0x121 to the VCU
@@ -50,13 +53,18 @@ typedef struct {
   uint8_t lka_sts;  // ADAS_LKASts, from ADAS_0x314
   bool east_prev;
   bool east_as_cancel;
+  bool east_rx_prev;
+  bool east_rx_slow;  // the current East press started stopped or crawling with ACC not engaged
   uint8_t south_held;  // Pressed frames of the current press, while short
   bool south_long;  // the current press has turned long (or invalid)
   uint8_t south_replay;  // Pressed frames left to hand on after a short press
+  bool go_tap_seen;
+  uint32_t go_tap_start;  // start of the last throttle tap shown to the ADAS (Autospeed moving off)
   uint8_t set_speed;  // ADAS_AccTrgSpdDisp (0x31C), 255 = none
   uint8_t resume_target;  // the set speed to roll to: the speed at the press, in the dash unit
   bool roll_press_prev;
   bool roll_cancel;  // the current press started with ACC engaged
+  bool roll_as_north;  // the current press resumes ACC: it reaches the ADAS as North
   bool north_prev;
   bool resume_east_prev;
   uint8_t resume_trigger;  // North/East that started it, while still held
@@ -82,12 +90,9 @@ static FiskerState fisker_states[2];
 // Buses: ADASBUS = bus 0.
 //   TX  0x1D0  ADAS_LatCtrl_SteerAnReq    steering angle (SecOC)
 //   TX  0x1C0  ADAS_LatCtrl activation    plain E2E, lateral activation/status
-//   TX  0x121  ADAS_LgtCtrl_AccelReq      accel (SecOC, longitudinal only)
-//   TX  0x117  ADAS long control status   plain E2E, Sts/Typ (CC -> ACC transition)
-//   TX  0x118  ADAS long/ESP handshake    plain E2E, ESP-side mirror + jerk/prefill/AEB
 //   TX  0x52A  ICC settings spoof         bus 2 (to ADAS); plain E2E — see below
 //   TX  0x5D0  0x1D0 candidates           bus 1, buffered for fisker_fwd_modify, never sent
-//   TX  0x521  0x121 candidates           bus 1, stop assist only (see below), never sent
+//   TX  0x521  0x121 candidates           bus 1, Autospeed only (see below), never sent
 //   RX  0x115  wheel speeds -> safety.vehicle_moving
 //   RX  0x318  vehicle speed + brake pedal
 //   RX  0x1C2  EPS steering angle
@@ -249,9 +254,8 @@ static bool fisker_cand_armed(void) {
 #define FISKER_MAX_ANGLE_CAN 9600   // 600 deg * 16 CAN/deg
 
 // Accel: raw CAN at 0.0004882 m/s^2/LSB, offset -16 m/s^2. raw = (accel + 16) / 0.0004882
-#define FISKER_ACCEL_INACTIVE 32773  //  0.0 m/s^2
-#define FISKER_ACCEL_MAX      36870  // +2.0 m/s^2
-#define FISKER_ACCEL_MIN      25604  // -3.5 m/s^2
+#define FISKER_ACCEL_MAX      35846  // +1.5 m/s^2 (CarControllerParams.ACCEL_MAX)
+#define FISKER_ACCEL_MIN      25604  // -3.5 m/s^2 (CarControllerParams.ACCEL_MIN)
 
 
 // Cruise sources. Cars with ACC coded run the ADAS module's full ACC (ADAS_0x313, bus 2);
@@ -277,25 +281,37 @@ static void fisker_update_cruise(void) {
   pcm_cruise_check(engaged);
 }
 
-// ---- Stop assist: lower the car's own ACC request (0x121, bus 2 -> VCU) --------------------
-// With FISKER_FLAG_STOP_ASSIST (the FiskerStopAssist toggle) the car's own ACC (the "Hydra")
-// keeps driving, and sunnypilot only slows the car for a red light or stop sign its driving
-// model sees. The Hydra's ACC brakes and accelerates through 0x121 alone (route 00000015). Like
-// steering, openpilot ships a window of fully-stamped 0x121 payloads as 0x521 on bus 1 (buffered,
-// never sent), and fisker_fwd_modify swaps the one matching the Hydra's counters in for the
-// Hydra's own frame on its way to the VCU, only when ALL of these hold:
-//  * ACC Active (ADAS_Sts_ACC_ICC 3: not Override, not a standstill state) and controls allowed
+// ---- Autospeed: sunnypilot's acceleration in place of the car's own ACC request (0x121, bus 2 -> VCU) ----
+// With FISKER_FLAG_AUTOSPEED (the FiskerAutospeed toggle) sunnypilot does the longitudinal control (openpilot
+// 1.0's Autospeed planner), but the car's own ACC (the "Hydra") keeps running underneath: it still sends its
+// 0x117/0x118 status and AEB frames and its own 0x121, so the VCU and ESP only ever hear one sender. The
+// Hydra's ACC brakes and accelerates through 0x121 alone (route 00000015). Like steering, openpilot ships a
+// window of fully-stamped 0x121 payloads as 0x521 on bus 1 (buffered, never sent), and fisker_fwd_modify
+// swaps the one matching the Hydra's counters in for the Hydra's own frame on its way to the VCU, only when
+// ALL of these hold:
+//  * ACC Active (ADAS_Sts_ACC_ICC 3, not Override) or in its standstill wait (5 or the go prompt 11), and controls allowed. In the
+//    wait the ADAS holds the car and needs the driver to move off, but still reports longitudinal control
+//    active to the VCU (ADAS_LgtCtrl_Sts 3; route 00000028 seg 8), so Autospeed moves off itself
 //  * both frames ADAS_LgtCtrl_AccelVld Valid
-//  * the candidate asks for LESS acceleration than the Hydra: it can only ever take some away
-//  * the candidate is no lower than -2.0 m/s^2 (sunnypilot itself goes down to -1.5)
-//  * it is at most 0.1 m/s^2 (10 m/s^3) below the last value forwarded, or below the last
+//  * the Hydra has not asked for AEB, brake pre-fill, a brake jerk or HBA on 0x118 in the last second:
+//    in an emergency the car's own request always goes through
+//  * the Hydra is not braking hard (below -1.5 m/s^2) and more than 0.3 m/s^2 harder than the candidate:
+//    Autospeed never brakes less than the car's own ACC when it brakes hard. On route 0000008d (Dec 21)
+//    the Hydra asked -3.5 for a nearly stopped car while Autospeed was still at -2.7, and the ACC switched
+//    itself off (3 -> 8 -> 10 -> 2) with the car 35 m behind it
+//  * the candidate is within FISKER_ACCEL_MIN..FISKER_ACCEL_MAX (-3.5..+1.5 m/s^2)
+//  * it is at most 0.1 m/s^2 (10 m/s^3) away from the last value forwarded, or from the last
 //    candidate forwarded within 250 ms, so a missed frame resumes where it left off
 // Otherwise the Hydra's own frame goes through untouched, as it does with the toggle off.
 #define FISKER_ACCEL_CANDIDATE_ADDR  0x521U
-#define FISKER_STOP_ACCEL_FLOOR      28677    // -2.0 m/s^2
-#define FISKER_STOP_ACCEL_STEP       205      //  0.1 m/s^2 per 10 ms frame
-#define FISKER_STOP_RESUME_US        250000U
+#define FISKER_ACCEL_STEP            205      //  0.1 m/s^2 per 10 ms frame
+#define FISKER_ACCEL_RESUME_US       250000U
+#define FISKER_EMERGENCY_HOLD_US     1000000U
+#define FISKER_ACCEL_HARD_BRAKE      29701    // -1.5 m/s^2
+#define FISKER_ACCEL_BRAKE_MARGIN    615      //  0.3 m/s^2
 #define FISKER_ACC_STATE_ACTIVE      3
+#define FISKER_ACC_STATE_STANDSTILL  5   // the ADAS's standstill wait (~5 s after stopping): it holds, and won't move off itself
+#define FISKER_ACC_STATE_GO_PROMPT   11  // Standstill_GoNotification: still holding, asking the driver to move off (route 0000008e)
 
 static int fisker_get_accel(const uint8_t *data) {
   return (data[2] << 8) | data[3];          // ADAS_LgtCtrl_AccelReq 23|16
@@ -305,20 +321,41 @@ static bool fisker_accel_valid(const uint8_t *data) {
   return ((data[1] >> 4) & 0x03U) == 1U;     // ADAS_LgtCtrl_AccelVld 13|2: 1 = Valid
 }
 
-static void fisker_stop_assist_modify(CANPacket_t *to_send) {
+// ADAS_0x118 (Hydra -> ESP): any AEB, brake pre-fill, brake jerk or hydraulic brake assist request
+static void fisker_track_emergency(const CANPacket_t *msg) {
+  bool hba = (msg->data[3] & 0x07U) != 0U;               // ADAS_HBAReq 26|3
+  bool jerk = (msg->data[4] & 0x03U) == 1U;              // ADAS_JerkReq 33|2
+  bool prefill = ((msg->data[4] >> 4) & 0x03U) == 1U;    // ADAS_BrkPrefillReq 37|2
+  bool aeb = (msg->data[5] & 0x0FU) != 0U;               // ADAS_AEB_ActvTyp 43|4
+  if (hba || jerk || prefill || aeb) {
+    FK.emergency_last = safety_ts;
+    FK.emergency_seen = true;
+  }
+}
+
+static bool fisker_emergency_active(void) {
+  return FK.emergency_seen && (safety_get_ts_elapsed(safety_ts, FK.emergency_last) < FISKER_EMERGENCY_HOLD_US);
+}
+
+static bool fisker_accel_step_ok(int accel, int ref) {
+  return (accel >= (ref - FISKER_ACCEL_STEP)) && (accel <= (ref + FISKER_ACCEL_STEP));
+}
+
+static void fisker_autospeed_modify(CANPacket_t *to_send) {
   uint32_t now = safety_ts;
-  int oem_accel = fisker_get_accel(to_send->data);
-  int emitted = oem_accel;
+  int emitted = fisker_get_accel(to_send->data);
   bool armed = safety_get_ts_elapsed(now, FK.accel_cand_last_rx) < FISKER_CAND_ARM_US;
-  if (armed && safety.controls_allowed && (FK.adas_cc_state == FISKER_ACC_STATE_ACTIVE) && fisker_accel_valid(to_send->data)) {
+  bool acc_on = (FK.adas_cc_state == FISKER_ACC_STATE_ACTIVE) || (FK.adas_cc_state == FISKER_ACC_STATE_STANDSTILL) ||
+                (FK.adas_cc_state == FISKER_ACC_STATE_GO_PROMPT);
+  if (armed && safety.controls_allowed && acc_on &&
+      fisker_accel_valid(to_send->data) && !fisker_emergency_active()) {
     const FiskerCandidate *c = fisker_cand_find(FK.accel_cand, to_send);
     if ((c != NULL) && c->ok) {
       int accel = fisker_get_accel(c->data);
-      int ref = FK.accel_last_fwd;
-      if (FK.accel_sub_seen && (safety_get_ts_elapsed(now, FK.accel_last_sub_ts) < FISKER_STOP_RESUME_US)) {
-        ref = safety_min_int(ref, FK.accel_last_sub);
-      }
-      if ((accel < oem_accel) && (accel >= (ref - FISKER_STOP_ACCEL_STEP))) {
+      bool hydra_brakes_harder = (emitted < FISKER_ACCEL_HARD_BRAKE) && (emitted < (accel - FISKER_ACCEL_BRAKE_MARGIN));
+      bool resume = FK.accel_sub_seen && (safety_get_ts_elapsed(now, FK.accel_last_sub_ts) < FISKER_ACCEL_RESUME_US);
+      if (!hydra_brakes_harder &&
+          (fisker_accel_step_ok(accel, FK.accel_last_fwd) || (resume && fisker_accel_step_ok(accel, FK.accel_last_sub)))) {
         for (int i = 0; i < 8; i++) {
           to_send->data[i] = c->data[i];
         }
@@ -349,6 +386,12 @@ static void fisker_stop_assist_modify(CANPacket_t *to_send) {
 #define FISKER_ACC_FAULT_TEXT         7U         // ADAS_IDS_WarnTxtReq ACC_fault
 #define FISKER_ADAS_FAULT_CHIME       3U         // ADAS_ChimeReq Fault_chime
 #define FISKER_0x317_DATA_ID          205U       // E2E DataID of ADAS_0x317
+// With Autospeed the car stops further back than the ACC would (openpilot's gap), so the ACC goes straight to its
+// "press to go" state (ADAS_Sts_ACC_ICC 11) and asks for it the whole stop: text 15 (unnamed in the matrix) with
+// the amber warning chime every few seconds (route 00000090, Dec 22). Autospeed moves off itself, so both are hidden.
+#define FISKER_GO_PROMPT_TEXT         15U
+#define FISKER_GO_PROMPT_CHIME        4U         // ADAS_ChimeReq Warning_light_amber
+static bool fisker_autospeed_on(void);
 
 static void fisker_update_acc_fault_filter(void) {
   uint32_t now = safety_ts;
@@ -459,6 +502,16 @@ static void fisker_filter_dash_warnings(CANPacket_t *to_send) {
   if (modified && (chime == FISKER_ADAS_FAULT_CHIME)) {
     to_send->data[2] &= 0x07U;
   }
+  if ((FK.adas_cc_state == 11) && fisker_autospeed_on()) {
+    if (text == FISKER_GO_PROMPT_TEXT) {
+      to_send->data[3] &= 0xC0U;
+      modified = true;
+    }
+    if (chime == FISKER_GO_PROMPT_CHIME) {
+      to_send->data[2] &= 0x07U;
+      modified = true;
+    }
+  }
   if (modified) {
     to_send->data[0] = fisker_crc8_j1850(FISKER_0x317_DATA_ID, &to_send->data[1], 7);
   }
@@ -518,8 +571,76 @@ static bool fisker_east_to_cancel(CANPacket_t *to_send) {
 // MADS toggle, but it starts as a short press, so it changed the gap as well. The ADAS now
 // sees South only once the press has ended without turning long: the same number of
 // Pressed frames, replayed right after release. A long press never reaches the ADAS. The
-// gap still changes on a short press, just after release instead of during it.
+// gap still changes on a short press, just after release instead of during it. With Autospeed switched on the
+// short press is sunnypilot's following distance instead (carstate), and never reaches the ADAS either.
 #define FISKER_SOUTH_MAX_FRAMES  10U   // replay cap (0x514 is 20 Hz; a tap is 1-3 frames)
+
+#define FISKER_AUTOSPEED_ON_ADDR  0x614U
+#define FISKER_AUTOSPEED_ON_US    500000U
+
+// Autospeed switched on (FiskerAutospeed, live): the carcontroller says so at 10 Hz
+static bool fisker_autospeed_on(void) {
+  return FK.autospeed && FK.autospeed_on_seen && (safety_get_ts_elapsed(safety_ts, FK.autospeed_on_last) < FISKER_AUTOSPEED_ON_US);
+}
+
+// ---- Autospeed move-off tap (VCU_0x214, bus 0 -> ADAS only) ----
+// After a few seconds stopped the ADAS sits in its go prompt (11) or standstill wait (5) and only
+// leaves it when the driver taps the throttle. When Autospeed moves off by itself from there the
+// ACC, still waiting, drops out at ~12 mph (route 00000090, Dec 22: 11 -> 5 -> 10 -> 3 -> 7 -> 2).
+// So when Autospeed's own request turns to pulling away (a fresh swapped-in 0x121 above
+// FISKER_GO_TAP_ACCEL) in either state, the ADAS's copy of 0x214 shows a short, light tap
+// (4.8 % for 150 ms; real taps of 4.4 % took 11 -> 3 in ~100 ms, route 0000008e seg 20). The ADAS
+// reads the pedal from VCU_0x1BA (VCU_DrvrAPSPerc + VCU_DrvrAPSGrdt): a tap shown on 0x214 alone
+// did nothing (route 00000092, Dec 22: 9 taps, ACC stayed 11), so both carry it, and 0x1BA also
+// shows the rising-pedal gradient of a real tap for its first 50 ms. Never with the brake pressed or
+// out of a forward gear, at most once a second, and a real pedal press above it passes unchanged.
+// The VCU never sees this: only the copies forwarded to the ADAS change (E2E DataIDs 18 and 0x75;
+// the SecOC bytes of 0x214 on this bus are zero, 0x1BA has none).
+#define FISKER_GO_TAP_ACCEL     33183    // +0.2 m/s^2 (Autospeed holds at -0.4 while stopped)
+#define FISKER_GO_TAP_APS       12U      // 4.8 % at 0.4 %/bit
+#define FISKER_GO_TAP_US        150000U
+#define FISKER_GO_TAP_GAP_US    1000000U
+#define FISKER_GO_TAP_FRESH_US  50000U
+#define FISKER_0x214_DATA_ID    18U
+#define FISKER_0x1BA_DATA_ID    0x75U
+#define FISKER_GO_TAP_GRDT      4U       // VCU_DrvrAPSGrdt while the tap rises (Ben's: 1..7)
+#define FISKER_GO_TAP_RISE_US   50000U
+
+// Starts a tap when due; true while one runs
+static bool fisker_go_tap_active(void) {
+  uint32_t now = safety_ts;
+  bool waiting = (FK.adas_cc_state == FISKER_ACC_STATE_STANDSTILL) || (FK.adas_cc_state == FISKER_ACC_STATE_GO_PROMPT);
+  bool pulling = FK.accel_sub_seen && (safety_get_ts_elapsed(now, FK.accel_last_sub_ts) < FISKER_GO_TAP_FRESH_US) &&
+                 (FK.accel_last_sub > FISKER_GO_TAP_ACCEL);
+  bool in_tap = FK.go_tap_seen && (safety_get_ts_elapsed(now, FK.go_tap_start) < FISKER_GO_TAP_US);
+  bool may_start = !FK.go_tap_seen || (safety_get_ts_elapsed(now, FK.go_tap_start) >= FISKER_GO_TAP_GAP_US);
+  bool ok = fisker_autospeed_on() && safety.controls_allowed && !safety.brake_pressed && FK.gear_forward;
+  if (ok && !in_tap && may_start && waiting && pulling) {
+    FK.go_tap_start = now;
+    FK.go_tap_seen = true;
+    in_tap = true;
+  }
+  return ok && in_tap;
+}
+
+static void fisker_go_tap(CANPacket_t *to_send) {
+  if (fisker_go_tap_active()) {
+    if (to_send->addr == 0x214U) {
+      if (to_send->data[6] < FISKER_GO_TAP_APS) {
+        to_send->data[6] = FISKER_GO_TAP_APS;   // VCU_APSPerc 55|8
+        to_send->data[0] = fisker_crc8_j1850(FISKER_0x214_DATA_ID, &to_send->data[1], 7);
+      }
+    } else if (to_send->data[2] < FISKER_GO_TAP_APS) {
+      to_send->data[2] = FISKER_GO_TAP_APS;   // VCU_DrvrAPSPerc 16|8
+      bool rising = safety_get_ts_elapsed(safety_ts, FK.go_tap_start) < FISKER_GO_TAP_RISE_US;
+      if (rising && (to_send->data[7] < FISKER_GO_TAP_GRDT)) {
+        to_send->data[7] = FISKER_GO_TAP_GRDT;   // VCU_DrvrAPSGrdt 56|8
+      }
+      to_send->data[0] = fisker_crc8_j1850(FISKER_0x1BA_DATA_ID, &to_send->data[1], 7);
+    } else {
+    }
+  }
+}
 
 static bool fisker_hold_south(CANPacket_t *to_send) {
   uint8_t south = to_send->data[4] & 0x03U;                // MFS_RiBtnSouth 33|2
@@ -536,7 +657,7 @@ static bool fisker_hold_south(CANPacket_t *to_send) {
     to_send->data[4] &= 0xFCU;
     modified = true;
   } else {
-    if (!FK.south_long && (FK.south_held > 0U)) {
+    if (!FK.south_long && (FK.south_held > 0U) && !fisker_autospeed_on()) {
       FK.south_replay = FK.south_held;
     }
     FK.south_held = 0U;
@@ -558,9 +679,13 @@ static bool fisker_hold_south(CANPacket_t *to_send) {
 // adds roller clicks (one roller step is one unit of the set speed, ~0.1 s to take; route 0000008a)
 // until the set speed matches the car's speed at the press, rounded to the dash unit. Braking, ACC
 // dropping or any other right-side button ends it at once, and it gives up if ACC hasn't engaged
-// FISKER_RESUME_ENGAGE_FRAMES after the button is let go. The roller press with ACC not engaged is
-// left to the car (resume at the last set speed); a press that starts with ACC engaged reaches the
-// ADAS as North for as long as it is held, which cancels ACC (steering, like after braking, stays).
+// FISKER_RESUME_ENGAGE_FRAMES after the button is let go. The car does nothing with the roller press
+// itself (17 presses in standby on routes 0000008b/8c, 17 Dec 2026), so one that starts with ACC not
+// engaged, at FISKER_RESUME_MIN_SPEED or more, off the brake and with no other right-side button,
+// reaches the ADAS as North for as long as it is held, which engages ACC at its last set speed (no
+// clicks to the current speed). A press that starts with ACC engaged reaches the ADAS as North too,
+// which cancels ACC (steering, like after braking, stays).
+#define FISKER_EAST_SLOW_MAX_SPEED    (10.0f * KPH_TO_MS)   // East = steering toggle below this, ACC off
 #define FISKER_RESUME_MIN_SPEED       (12.0f * KPH_TO_MS)   // the ADAS refuses ACC below ~10 km/h
 #define FISKER_RESUME_ENGAGE_FRAMES   20U                   // 1 s after the button is let go for ACC to engage (0x514 is 20 Hz)
 #define FISKER_RESUME_SETTLE_FRAMES   4U                    // after engaging and after the clicks, for the set speed to catch up
@@ -625,11 +750,18 @@ static bool fisker_roll_resume(CANPacket_t *to_send) {
 
   if (rising) {
     FK.roll_cancel = safety.cruise_engaged_prev && (FK.resume == FISKER_RESUME_IDLE);
+    FK.roll_as_north = !safety.cruise_engaged_prev && (FK.resume == FISKER_RESUME_IDLE) && !safety.brake_pressed &&
+                       !rest && !north && !east && (safety.vehicle_speed.min >= ROUND(FISKER_RESUME_MIN_SPEED * VEHICLE_SPEED_FACTOR));
   } else if (!press) {
     FK.roll_cancel = false;
+    FK.roll_as_north = false;
   } else {
   }
-  if (FK.roll_cancel) {
+  if (FK.roll_as_north) {
+    to_send->data[5] &= 0x3FU;                                            // MFS_RiRollPress released
+    to_send->data[3] = (uint8_t)((to_send->data[3] & 0x9FU) | 0x20U);    // MFS_RiBtnNorth = 1 (Pressed)
+    modified = true;
+  } else if (FK.roll_cancel) {
     to_send->data[3] = (uint8_t)((to_send->data[3] & 0x9FU) | 0x20U);    // MFS_RiBtnNorth = 1 (Pressed)
     modified = true;
   } else {
@@ -798,9 +930,24 @@ static void fisker_rx_hook(const CANPacket_t *msg) {
     // follow-distance adjustment, so firing MADS on it would clash. Openpilot's carstate
     // uses the same long-press-only predicate for the ButtonType.lkas edge, keeping the
     // two sides in lockstep.
+    //
+    // East pressed stopped or crawling with ACC not engaged is sunnypilot's steering toggle too
+    // (carstate EAST_SLOW_MAX_SPEED, 8 km/h: the ADAS won't engage ACC that slowly). Without it
+    // here, sunnypilot turned steering on and the panda didn't, and 2 s later sunnypilot showed
+    // "Controls Mismatch: Lateral" (route 0000008d, Dec 21). The limit here is a little higher
+    // than carstate's, so a press near it can't turn steering on in sunnypilot alone.
     if (msg->addr == 0x514U) {
       int rbs = msg->data[4] & 0x03U;
-      safety.mads_button_press = (rbs == 2) ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
+      bool east = ((msg->data[4] >> 4) & 0x03U) != 0U;   // MFS_RiBtnEast 37|2
+      if (east && !FK.east_rx_prev) {
+        FK.east_rx_slow = !safety.cruise_engaged_prev &&
+                          (safety.vehicle_speed.max < ROUND(FISKER_EAST_SLOW_MAX_SPEED * VEHICLE_SPEED_FACTOR));
+      } else if (!east) {
+        FK.east_rx_slow = false;
+      } else {
+      }
+      FK.east_rx_prev = east;
+      safety.mads_button_press = ((rbs == 2) || FK.east_rx_slow) ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
     }
   }
 
@@ -852,12 +999,6 @@ static bool fisker_tx_hook(const CANPacket_t *msg) {
     },
   };
 
-  static const LongitudinalLimits FISKER_LONG_LIMITS = {
-    .max_accel = FISKER_ACCEL_MAX,
-    .min_accel = FISKER_ACCEL_MIN,
-    .inactive_accel = FISKER_ACCEL_INACTIVE,
-  };
-
   bool tx = true;
 
   // Steering angle command (0x1D0). 0x1D0 carries no explicit enable bit, so the
@@ -884,15 +1025,6 @@ static bool fisker_tx_hook(const CANPacket_t *msg) {
     }
   }
 
-  // Accel command (0x121). Only in the TX list with openpilot longitudinal, so without
-  // it the frame never reaches this hook.
-  if (msg->addr == 0x121U) {
-    int raw_accel = (msg->data[2] << 8) | msg->data[3];
-    if (longitudinal_accel_checks(raw_accel, FISKER_LONG_LIMITS)) {
-      tx = false;
-    }
-  }
-
   // 0x1D0 candidate pool (0x5D0 on bus 1). Each candidate is a fully-stamped 0x1D0
   // payload for the counter in its byte 4. Validate the angle with the SAME limits as a
   // direct 0x1D0 (panda's actuator-rate safety must still hold — the angle reaches the
@@ -914,13 +1046,21 @@ static bool fisker_tx_hook(const CANPacket_t *msg) {
     tx = false;  // panda-internal: never transmit onto the radar link
   }
 
-  // 0x121 candidate pool for stop assist (0x521 on bus 1; only in the TX list with the stop
-  // assist flag). Buffered and rejected like 0x5D0; fisker_stop_assist_modify does the checks
-  // against the Hydra's own frame.
+  // 0x121 candidate pool for Autospeed (0x521 on bus 1; only in the TX list with the Autospeed
+  // flag). Buffered and rejected like 0x5D0; fisker_autospeed_modify does the checks against the
+  // Hydra's own frame.
   if ((msg->addr == FISKER_ACCEL_CANDIDATE_ADDR) && (msg->bus == 1U)) {
-    bool accel_ok = fisker_accel_valid(msg->data) && (fisker_get_accel(msg->data) >= FISKER_STOP_ACCEL_FLOOR);
+    int cand_accel = fisker_get_accel(msg->data);
+    bool accel_ok = fisker_accel_valid(msg->data) && (cand_accel >= FISKER_ACCEL_MIN) && (cand_accel <= FISKER_ACCEL_MAX);
     const FiskerCandidate *c = fisker_cand_store(FK.accel_cand, msg, accel_ok);
     FK.accel_cand_last_rx = c->rx_ts;
+    tx = false;
+  }
+
+  // Autospeed switched on (0x614 on bus 1, only in the TX list with the Autospeed flag): rejected, see fisker_autospeed_on
+  if ((msg->addr == FISKER_AUTOSPEED_ON_ADDR) && (msg->bus == 1U)) {
+    FK.autospeed_on_last = safety_ts;
+    FK.autospeed_on_seen = true;
     tx = false;
   }
 
@@ -957,6 +1097,10 @@ static bool fisker_fwd_modify(CANPacket_t *to_send) {
     uint8_t gear = to_send->data[3] & 0x0FU;
     FK.gear_forward = (gear == 4U) || (gear == 6U) || (gear == 7U);
     fisker_update_acc_fault_filter();
+    fisker_go_tap(to_send);
+  }
+  if ((to_send->addr == 0x1BAU) && (to_send->bus == 0U)) {
+    fisker_go_tap(to_send);
   }
   if ((to_send->addr == 0x317U) && (to_send->bus == 2U)) {
     fisker_filter_dash_warnings(to_send);
@@ -992,8 +1136,11 @@ static bool fisker_fwd_modify(CANPacket_t *to_send) {
       emit = false;  // armed but nothing valid to send this frame -> gap
     }
   }
-  if ((to_send->addr == 0x121U) && (to_send->bus == 2U) && FK.stop_assist) {
-    fisker_stop_assist_modify(to_send);
+  if ((to_send->addr == 0x118U) && (to_send->bus == 2U)) {
+    fisker_track_emergency(to_send);
+  }
+  if ((to_send->addr == 0x121U) && (to_send->bus == 2U) && FK.autospeed) {
+    fisker_autospeed_modify(to_send);
   }
   return emit;
 }
@@ -1015,20 +1162,11 @@ static safety_config fisker_init(uint16_t param) {
     {0x52A, 2, 8, .check_relay = false},                                    // ICC settings spoof (bus 2)
     {0x35B, 2, 8, .check_relay = false},                                    // ICC SVS/BSD/APA settings (bus 2)
   };
-  static const CanMsg FISKER_LONG_TX_MSGS[] = {
+  static const CanMsg FISKER_AUTOSPEED_TX_MSGS[] = {
     {0x1D0, 0, 8, .check_relay = true, .disable_static_blocking = true},    // steering angle (fwd path; see fisker_fwd_modify)
     {0x5D0, 1, 8, .check_relay = false},                                    // 0x1D0 candidate pool (buffered, then rejected: never sent on bus 1)
-    {0x1C0, 0, 8, .check_relay = true, .disable_static_blocking = true},    // lateral activation
-    {0x121, 0, 8, .check_relay = true, .disable_static_blocking = true},    // accel (op long only)
-    {0x117, 0, 8, .check_relay = true, .disable_static_blocking = true},    // long control status
-    {0x118, 0, 8, .check_relay = true, .disable_static_blocking = true},    // long/ESP handshake
-    {0x52A, 2, 8, .check_relay = false},                                    // ICC settings spoof (bus 2)
-    {0x35B, 2, 8, .check_relay = false},                                    // ICC SVS/BSD/APA settings (bus 2)
-  };
-  static const CanMsg FISKER_STOP_ASSIST_TX_MSGS[] = {
-    {0x1D0, 0, 8, .check_relay = true, .disable_static_blocking = true},    // steering angle (fwd path; see fisker_fwd_modify)
-    {0x5D0, 1, 8, .check_relay = false},                                    // 0x1D0 candidate pool (buffered, then rejected: never sent on bus 1)
-    {0x521, 1, 8, .check_relay = false},                                    // 0x121 candidate pool (stop assist; same)
+    {0x521, 1, 8, .check_relay = false},                                    // 0x121 candidate pool (Autospeed; same)
+    {0x614, 1, 8, .check_relay = false},                                    // Autospeed switched on (rejected; see fisker_autospeed_on)
     {0x1C0, 0, 8, .check_relay = true, .disable_static_blocking = true},    // lateral activation
     {0x52A, 2, 8, .check_relay = false},                                    // ICC settings spoof (bus 2)
     {0x35B, 2, 8, .check_relay = false},                                    // ICC SVS/BSD/APA settings (bus 2)
@@ -1046,17 +1184,10 @@ static safety_config fisker_init(uint16_t param) {
     {.msg = {{0x313, 2, 8,  50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* ADAS ACC state */ \
     {.msg = {{0x514, 0, 8,  20U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* MFSS buttons */
 
-  // Fisker on-vehicle bring-up: honor the LONG_CONTROL bit on release too. Stock openpilot
-  // hides longitudinal behind ALLOW_DEBUG for release builds, but this is a personal test
-  // fork and we need the flag to work so alpha_long can gate 0x121/0x117/0x118 in this
-  // firmware (release-tizi panda is not built with ALLOW_DEBUG). openpilot still gates
-  // openpilotLongitudinalControl behind AlphaLongitudinalEnabled, so this is only reachable
-  // by an explicit developer opt-in.
-  const uint16_t FISKER_FLAG_LONGITUDINAL_CONTROL = 1;
-  FK.longitudinal = GET_FLAG(param, FISKER_FLAG_LONGITUDINAL_CONTROL);
-  // Stop assist only makes sense with the car's own ACC driving
-  const uint16_t FISKER_FLAG_STOP_ASSIST = 4;
-  FK.stop_assist = GET_FLAG(param, FISKER_FLAG_STOP_ASSIST) && !FK.longitudinal;
+  // Autospeed: sunnypilot's acceleration in place of the car's own ACC request (bit 0, 1 = the old
+  // alpha longitudinal, is no longer used)
+  const uint16_t FISKER_FLAG_AUTOSPEED = 4;
+  FK.autospeed = GET_FLAG(param, FISKER_FLAG_AUTOSPEED);
   const uint16_t FISKER_PARAM_SP_VCU_BASIC_CRUISE = 1;
   FK.vcu_basic_cruise = GET_FLAG(safety_setup.current_safety_param_sp, FISKER_PARAM_SP_VCU_BASIC_CRUISE);
   // ADASIS META fix-up: bits 1-2 speed-limit unit, bits 3-4 traffic side, bits 5-14 country
@@ -1080,13 +1211,18 @@ static safety_config fisker_init(uint16_t param) {
   FK.lka_sts = 0U;
   FK.east_prev = false;
   FK.east_as_cancel = false;
+  FK.east_rx_prev = false;
+  FK.east_rx_slow = false;
   FK.south_held = 0U;
   FK.south_long = false;
   FK.south_replay = 0U;
+  FK.go_tap_seen = false;
+  FK.go_tap_start = 0U;
   FK.set_speed = 255U;
   FK.resume_target = 0U;
   FK.roll_press_prev = false;
   FK.roll_cancel = false;
+  FK.roll_as_north = false;
   FK.resume = FISKER_RESUME_IDLE;
   FK.resume_frames = 0U;
   FK.resume_clicks = 0U;
@@ -1101,10 +1237,14 @@ static safety_config fisker_init(uint16_t param) {
       FK.accel_cand[w][i].used = false;
     }
   }
-  FK.accel_last_fwd = FISKER_ACCEL_MAX;   // until the Hydra's first frame, nothing can pass the step check
+  FK.accel_last_fwd = FISKER_ACCEL_MAX + (2 * FISKER_ACCEL_STEP);   // until the Hydra's first frame, nothing can pass the step check
   FK.accel_last_sub = FISKER_ACCEL_MAX;
   FK.accel_last_sub_ts = 0U;
   FK.accel_sub_seen = false;
+  FK.emergency_last = 0U;
+  FK.emergency_seen = false;
+  FK.autospeed_on_seen = false;
+  FK.autospeed_on_last = 0U;
   FK.vcu_cc_state = 0;
 
   // Initialize the ICC relay tracker. Seeding to "now" opens its window immediately so
@@ -1128,10 +1268,8 @@ static safety_config fisker_init(uint16_t param) {
       {.msg = {{0x358, 0, 8,  10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // VCU basic CC state
     };
     // cppcheck-suppress knownConditionTrueFalse
-    if (FK.longitudinal) {
-      ret = BUILD_SAFETY_CFG(fisker_vcu_cruise_rx_checks, FISKER_LONG_TX_MSGS);
-    } else if (FK.stop_assist) {
-      ret = BUILD_SAFETY_CFG(fisker_vcu_cruise_rx_checks, FISKER_STOP_ASSIST_TX_MSGS);
+    if (FK.autospeed) {
+      ret = BUILD_SAFETY_CFG(fisker_vcu_cruise_rx_checks, FISKER_AUTOSPEED_TX_MSGS);
     } else {
       ret = BUILD_SAFETY_CFG(fisker_vcu_cruise_rx_checks, FISKER_TX_MSGS);
     }
@@ -1140,10 +1278,8 @@ static safety_config fisker_init(uint16_t param) {
       FISKER_COMMON_RX_CHECKS
     };
     // cppcheck-suppress knownConditionTrueFalse
-    if (FK.longitudinal) {
-      ret = BUILD_SAFETY_CFG(fisker_rx_checks, FISKER_LONG_TX_MSGS);
-    } else if (FK.stop_assist) {
-      ret = BUILD_SAFETY_CFG(fisker_rx_checks, FISKER_STOP_ASSIST_TX_MSGS);
+    if (FK.autospeed) {
+      ret = BUILD_SAFETY_CFG(fisker_rx_checks, FISKER_AUTOSPEED_TX_MSGS);
     } else {
       ret = BUILD_SAFETY_CFG(fisker_rx_checks, FISKER_TX_MSGS);
     }
@@ -1174,11 +1310,6 @@ static bool fisker_fwd_hook(int bus_num, int addr) {
     // substitute our candidate (when armed) or pass OEM's through (when disarmed). The
     // modify hook drops it when armed-but-no-candidate, so OEM's raw 0x1D0 never reaches
     // the EPS during engagement.
-    // Longitudinal (0x121) is unaffected by MADS — MADS is lateral-only. Only block the
-    // OEM's accel when cruise is engaged and openpilot is driving longitudinal.
-    if (FK.longitudinal && (addr == 0x121) && safety.controls_allowed) {
-      block_msg = true;
-    }
   }
   if (bus_num == 0) {
     // ICC settings spoof (0x52A, ICC → ADAS/FCM): block the real ICC_0x52A from
@@ -1197,7 +1328,7 @@ static bool fisker_fwd_hook(int bus_num, int addr) {
       block_msg = true;
     }
     // Keep openpilot's injected actuator frames OFF the OEM ADAS module's bus.
-    // ADAS_0x1D0/0x1C0 (and the longitudinal 0x121/0x117/0x118) are authored BY
+    // ADAS_0x1D0/0x1C0 are authored BY
     // the ADAS module; in stock operation they only ever travel ADAS(bus2) ->
     // vehicle(bus0). openpilot injects its own copies on bus 0 to drive the EPS/VCU
     // directly. Panda's default bus0->bus2 forwarding reflects those injections back
@@ -1209,9 +1340,6 @@ static bool fisker_fwd_hook(int bus_num, int addr) {
     // VCU_*, wheel-speed etc. still forward bus0->bus2 normally so the ADAS keeps
     // sensing vehicle state.)
     if ((addr == 0x1D0) || (addr == 0x1C0)) {
-      block_msg = true;
-    }
-    if (FK.longitudinal && ((addr == 0x121) || (addr == 0x117) || (addr == 0x118))) {
       block_msg = true;
     }
     // (EPS_0x1C2 block disabled — see fiskercan.py / carcontroller.py comments.)
