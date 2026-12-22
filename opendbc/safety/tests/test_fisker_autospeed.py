@@ -280,6 +280,17 @@ def vcu_0x214(aps=0, gear=4, alive=3):
   return bytes(d)
 
 
+def vcu_0x1ba(aps=0, grdt=0, alive=3):
+  """A VCU_0x1BA-shaped payload (route 0000008e): DrvrAPSPerc 16|8 (byte 2), DrvrAPSGrdt 56|8 (byte 7),
+  alive counter 11|4, E2E DataID 0x75 over bytes 1-7."""
+  d = bytearray.fromhex("008000a180000000")
+  d[1] = (d[1] & 0xF0) | (alive & 0x0F)
+  d[2] = aps
+  d[7] = grdt
+  d[0] = crc8_j1850(0x75, d[1:8])
+  return bytes(d)
+
+
 class TestFiskerGoTap(TestFiskerAutospeed):
   """Autospeed moving off from the ADAS's standstill wait (5) or go prompt (11): the ADAS's copy of 0x214 shows a
   short throttle tap, so the ACC leaves the wait instead of dropping out once the car moves (route 00000090)."""
@@ -297,15 +308,38 @@ class TestFiskerGoTap(TestFiskerAutospeed):
     d = bytes(pkt.data[0:16])
     return d[6], d[0] == crc8_j1850(18, d[1:8])
 
+  def _vcu_1ba(self, aps=0):
+    """0x1BA on its way to the ADAS: (DrvrAPSPerc, DrvrAPSGrdt, checksum ok)."""
+    pkt = libsafety_py.make_CANPacket(0x1BA, 0, vcu_0x1ba(aps=aps))
+    self.assertTrue(self.safety.safety_fwd_modify_hook(pkt))
+    d = bytes(pkt.data[0:8])
+    return d[2], d[7], d[0] == crc8_j1850(0x75, d[1:8])
+
   def _cycle(self, cand, autospeed=True, **kw):
-    """One 10 ms cycle: Autospeed on, our candidate, the Hydra's 0x121 (at -0.3), then the VCU's 0x214."""
+    """One 10 ms cycle: Autospeed on, our candidate, the Hydra's 0x121 (at -0.3), then the VCU's 0x214 and 0x1BA."""
     if autospeed:
       self._autospeed_on()
     self._cand(cand)
     self._hydra(-0.3)
     out = self._vcu(**kw)
+    self.last_1ba = self._vcu_1ba(aps=kw.get('aps', 0))
     self._next()
     return out
+
+  def test_tap_on_0x1ba_too(self):
+    self._autospeed_on()
+    self._ramp_to(-0.3, -0.4)
+    seen, accel = [], -0.4
+    for _ in range(60):
+      accel = min(0.8, accel + 0.05)
+      aps214 = self._cycle(accel)[0]
+      seen.append((aps214,) + self.last_1ba)
+    tap = [x for x in seen if x[0] == 12]
+    self.assertEqual(len(tap), 15)
+    self.assertTrue(all(x[1] == 12 and x[3] for x in tap), "0x1BA shows the same tap, checksum redone")
+    self.assertEqual([x[2] for x in tap[:5]], [4] * 5, "a rising gradient for 50 ms")
+    self.assertTrue(all(x[2] == 0 for x in tap[5:]))
+    self.assertTrue(all(x[1] == 0 for x in seen if x[0] == 0), "no 0x1BA change outside the tap")
 
   def _stopped_then_pull(self, **kw):
     """Holding at -0.4, then ramping to +0.8; the APSPerc the ADAS got each frame of the ramp."""

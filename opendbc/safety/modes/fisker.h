@@ -589,18 +589,25 @@ static bool fisker_autospeed_on(void) {
 // ACC, still waiting, drops out at ~12 mph (route 00000090, Dec 22: 11 -> 5 -> 10 -> 3 -> 7 -> 2).
 // So when Autospeed's own request turns to pulling away (a fresh swapped-in 0x121 above
 // FISKER_GO_TAP_ACCEL) in either state, the ADAS's copy of 0x214 shows a short, light tap
-// (VCU_APSPerc 4.8 % for 150 ms; real taps of 4.4 % took 11 -> 3 in ~100 ms, route 0000008e
-// seg 20). Never with the brake pressed or out of a forward gear, at most once a second, and a
-// real pedal press above it passes unchanged. The VCU never sees this: only the copy of the
-// VCU's 0x214 forwarded to the ADAS changes (E2E DataID 18; the SecOC bytes on this bus are zero).
+// (4.8 % for 150 ms; real taps of 4.4 % took 11 -> 3 in ~100 ms, route 0000008e seg 20). The ADAS
+// reads the pedal from VCU_0x1BA (VCU_DrvrAPSPerc + VCU_DrvrAPSGrdt): a tap shown on 0x214 alone
+// did nothing (route 00000092, Dec 22: 9 taps, ACC stayed 11), so both carry it, and 0x1BA also
+// shows the rising-pedal gradient of a real tap for its first 50 ms. Never with the brake pressed or
+// out of a forward gear, at most once a second, and a real pedal press above it passes unchanged.
+// The VCU never sees this: only the copies forwarded to the ADAS change (E2E DataIDs 18 and 0x75;
+// the SecOC bytes of 0x214 on this bus are zero, 0x1BA has none).
 #define FISKER_GO_TAP_ACCEL     33183    // +0.2 m/s^2 (Autospeed holds at -0.4 while stopped)
 #define FISKER_GO_TAP_APS       12U      // 4.8 % at 0.4 %/bit
 #define FISKER_GO_TAP_US        150000U
 #define FISKER_GO_TAP_GAP_US    1000000U
 #define FISKER_GO_TAP_FRESH_US  50000U
 #define FISKER_0x214_DATA_ID    18U
+#define FISKER_0x1BA_DATA_ID    0x75U
+#define FISKER_GO_TAP_GRDT      4U       // VCU_DrvrAPSGrdt while the tap rises (Ben's: 1..7)
+#define FISKER_GO_TAP_RISE_US   50000U
 
-static void fisker_go_tap(CANPacket_t *to_send) {
+// Starts a tap when due; true while one runs
+static bool fisker_go_tap_active(void) {
   uint32_t now = safety_ts;
   bool waiting = (FK.adas_cc_state == FISKER_ACC_STATE_STANDSTILL) || (FK.adas_cc_state == FISKER_ACC_STATE_GO_PROMPT);
   bool pulling = FK.accel_sub_seen && (safety_get_ts_elapsed(now, FK.accel_last_sub_ts) < FISKER_GO_TAP_FRESH_US) &&
@@ -613,9 +620,25 @@ static void fisker_go_tap(CANPacket_t *to_send) {
     FK.go_tap_seen = true;
     in_tap = true;
   }
-  if (ok && in_tap && (to_send->data[6] < FISKER_GO_TAP_APS)) {
-    to_send->data[6] = FISKER_GO_TAP_APS;   // VCU_APSPerc 55|8
-    to_send->data[0] = fisker_crc8_j1850(FISKER_0x214_DATA_ID, &to_send->data[1], 7);
+  return ok && in_tap;
+}
+
+static void fisker_go_tap(CANPacket_t *to_send) {
+  if (fisker_go_tap_active()) {
+    if (to_send->addr == 0x214U) {
+      if (to_send->data[6] < FISKER_GO_TAP_APS) {
+        to_send->data[6] = FISKER_GO_TAP_APS;   // VCU_APSPerc 55|8
+        to_send->data[0] = fisker_crc8_j1850(FISKER_0x214_DATA_ID, &to_send->data[1], 7);
+      }
+    } else if (to_send->data[2] < FISKER_GO_TAP_APS) {
+      to_send->data[2] = FISKER_GO_TAP_APS;   // VCU_DrvrAPSPerc 16|8
+      bool rising = safety_get_ts_elapsed(safety_ts, FK.go_tap_start) < FISKER_GO_TAP_RISE_US;
+      if (rising && (to_send->data[7] < FISKER_GO_TAP_GRDT)) {
+        to_send->data[7] = FISKER_GO_TAP_GRDT;   // VCU_DrvrAPSGrdt 56|8
+      }
+      to_send->data[0] = fisker_crc8_j1850(FISKER_0x1BA_DATA_ID, &to_send->data[1], 7);
+    } else {
+    }
   }
 }
 
@@ -1074,6 +1097,9 @@ static bool fisker_fwd_modify(CANPacket_t *to_send) {
     uint8_t gear = to_send->data[3] & 0x0FU;
     FK.gear_forward = (gear == 4U) || (gear == 6U) || (gear == 7U);
     fisker_update_acc_fault_filter();
+    fisker_go_tap(to_send);
+  }
+  if ((to_send->addr == 0x1BAU) && (to_send->bus == 0U)) {
     fisker_go_tap(to_send);
   }
   if ((to_send->addr == 0x317U) && (to_send->bus == 2U)) {
