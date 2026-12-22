@@ -623,6 +623,9 @@ class CarController(CarControllerBase):
       self._held_angle = None
     elif torque_takeover and steer_torque * self._push_sign >= RESUME_HOLD_TORQUE:
       self._held_angle = CS.out.steeringAngleDeg
+    elif CS.waiting_for_hands_off:
+      # Steering straight by hand since that push: its angle is out of date, so the resume starts from the wheel.
+      self._held_angle = CS.out.steeringAngleDeg
 
     # "We ARE OEM" counter continuation. All three counters (alive_1d0, alive_1c0,
     # secoc_window_ctr) are mirrored from OEM's authoritative bus-2 values + 1 at the

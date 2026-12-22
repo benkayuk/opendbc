@@ -280,6 +280,16 @@ OVERRIDE_RELEASE_TORQUE = 0.5  # Nm — resume gate (above the ~0.3 Nm hands-off
 OVERRIDE_RELEASE_FRAMES = 10   # ~0.1 s
 OVERRIDE_RELEASE_MAX_RATE = 10.0   # deg/s
 OVERRIDE_RATE_FRAMES = 10          # ~0.1 s
+# Near straight ahead, light torque on a still wheel doesn't mean the driver let go: it is also what steering
+# straight by hand looks like. Route 92 (2026-12-22): 26 of 29 resumes were within 5 deg of centre, 25 of those
+# with the hands-on sensor reading hands on, and 17 were retaken within 2 s, felt as the car grabbing the wheel
+# every couple of seconds. So within HANDBACK_CENTER_ANGLE, with the sensor reading hands on, the wheel stays
+# the driver's until the sensor sees them let go (0-0.7 s on that route), or until OVERRIDE_RELEASE_TORQUE and
+# OVERRIDE_RELEASE_MAX_RATE have held for HANDBACK_HANDS_ON_FRAMES without a break, for a hand just resting on the
+# wheel. In that route's 26 min of manual driving the torque rule alone would have grabbed 352 times, and this one
+# never. Further off centre the torque rule stays: a wheel let go mid-corner has to be caught at once.
+HANDBACK_CENTER_ANGLE = 15.0       # deg
+HANDBACK_HANDS_ON_FRAMES = 300     # ~3 s
 
 # Hands-on wheel sensor (capacitive, HOD_LINADAS_A_01 0x387, ~5 Hz). It reports a grab 0.2-0.4 s after
 # the hand lands, so "hands on" is held for HOD_HANDS_ON_HOLD after the last hands-on frame, and a

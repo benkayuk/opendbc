@@ -10,7 +10,7 @@ from opendbc.car.fisker.carcontroller import (CarController, LAT_CANDIDATE_ADDR,
 from opendbc.car.fisker.carstate import CarState
 from opendbc.car.fisker.interface import CarInterface
 from opendbc.car.fisker.values import (ANGLE_OVERRIDE_DEG, ANGLE_OVERRIDE_HANDS_OFF_FRAMES, ANGLE_OVERRIDE_RELEASE_DEG, CANBUS, CAR,
-                                        DBC, HOD_AFTER_TAKEOVER, HOD_STALE,
+                                        DBC, HANDBACK_CENTER_ANGLE, HANDBACK_HANDS_ON_FRAMES, HOD_AFTER_TAKEOVER, HOD_STALE,
                                         OVERRIDE_HANDS_OFF_TORQUE, OVERRIDE_HANDS_OFF_TRIP_FRAMES,
                                         OVERRIDE_HANDS_ON_TORQUE, OVERRIDE_HANDS_ON_TRIP_FRAMES,
                                         OVERRIDE_RATE_FRAMES, OVERRIDE_RELEASE_FRAMES, OVERRIDE_RELEASE_TORQUE,
@@ -404,6 +404,75 @@ class TestSteeringHandover(unittest.TestCase):
     for _ in range(OVERRIDE_RATE_FRAMES + OVERRIDE_RELEASE_FRAMES + 2):
       intervening(0.1, angle=angle)
     assert not cs.driver_intervening
+
+  def _take_over_near_center(self, cs, intervening, angle=1.0):
+    cs.mads_enabled = True
+    for _ in range(50):
+      intervening(0.0, hod=1, angle=angle)
+    for _ in range(OVERRIDE_HANDS_ON_TRIP_FRAMES + 2):
+      intervening(OVERRIDE_HANDS_ON_TORQUE + 0.3, hod=1, angle=angle)
+    assert cs.driver_intervening
+
+  def test_no_handback_near_center_with_hands_on(self):
+    # Steering straight by hand: light torque and a still wheel between small corrections (route 92). The wheel stays
+    # the driver's while the sensor reads hands on, and comes back within a sensor frame of letting go.
+    cs, intervening = self._takeover_feed()
+    self._take_over_near_center(cs, intervening)
+    for _ in range(5):
+      for _ in range(HANDBACK_HANDS_ON_FRAMES - 20):
+        assert intervening(0.1, hod=1, angle=1.0)
+      assert cs.waiting_for_hands_off
+      for _ in range(5):
+        assert intervening(OVERRIDE_RELEASE_TORQUE + 0.2, hod=1, angle=1.0)
+    for _ in range(OVERRIDE_RELEASE_FRAMES + 22):
+      intervening(0.1, hod=2, angle=1.0)
+    assert not cs.driver_intervening and not cs.waiting_for_hands_off
+
+  def test_handback_near_center_with_resting_hand(self):
+    cs, intervening = self._takeover_feed()
+    self._take_over_near_center(cs, intervening)
+    for _ in range(HANDBACK_HANDS_ON_FRAMES - 1):
+      assert intervening(0.1, hod=1, angle=1.0)
+    for _ in range(3):
+      intervening(0.1, hod=1, angle=1.0)
+    assert not cs.driver_intervening
+
+  @parameterized('case', ['off_center', 'turn_signal', 'steering_was_off', 'no_sensor'])
+  def test_quick_handback_kept(self, case):
+    # Mid-corner, a lane-change nudge, steering switched on with a hand on the wheel, or no sensor: as before.
+    cs, intervening = self._takeover_feed()
+    angle = HANDBACK_CENTER_ANGLE + 5.0 if case == 'off_center' else 1.0
+    self._take_over_near_center(cs, intervening, angle)
+    if case == 'turn_signal':
+      cs._blinker_on = True
+    elif case == 'steering_was_off':
+      cs.mads_enabled = False
+      intervening(0.1, hod=1, angle=angle)
+      cs.mads_enabled = True
+    for _ in range(OVERRIDE_RELEASE_FRAMES + 2):
+      intervening(0.1, hod=0 if case == 'no_sensor' else 1, angle=angle)
+    if case == 'no_sensor':                # until the last hands-on frame has been replaced
+      for _ in range(20):
+        intervening(0.1, hod=0, angle=angle)
+    assert not cs.driver_intervening
+
+  def test_resume_from_wheel_after_steering_straight_by_hand(self):
+    # The angle of a push seconds ago is stale once the driver has steered straight by hand since.
+    controller, cs, cc, cc_sp = _steering_session(10.0, 10.0)
+    cs.hands_on_wheel = True
+    controller.update(cc.as_reader(), cc_sp, cs, 0)
+    cs.driver_intervening = True
+    cs.out.steeringTorque = 1.8
+    cs.out.steeringAngleDeg = 8.0
+    controller.update(cc.as_reader(), cc_sp, cs, 0)
+    cs.waiting_for_hands_off = True
+    cs.out.steeringTorque = 0.1
+    cs.out.steeringAngleDeg = 1.0
+    for _ in range(5):
+      controller.update(cc.as_reader(), cc_sp, cs, 0)
+    cs.driver_intervening = cs.waiting_for_hands_off = False
+    controller.update(cc.as_reader(), cc_sp, cs, 0)
+    assert controller._resume_from == 1.0 and controller.engage_delay_remaining == 0
 
   def test_late_hands_on_reading_trips_at_once(self):
     # A real grab lands before the sensor reports it: once it does, the push already held counts.

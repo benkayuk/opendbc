@@ -12,6 +12,8 @@ from opendbc.car.fisker.values import (
   BUTTON_MAP,
   CANBUS,
   DBC,
+  HANDBACK_CENTER_ANGLE,
+  HANDBACK_HANDS_ON_FRAMES,
   HOD_AFTER_TAKEOVER,
   HOD_HANDS_ON_HOLD,
   HOD_STALE,
@@ -308,9 +310,15 @@ class CarState(CarStateBase):
     self._torque_override_release_frames = 0
     self._torque_override_trip_frames = 0
     self._torque_override_trip_frames_hands_off = 0
+    # Hand-back near centre (see HANDBACK_CENTER_ANGLE)
+    self._handback_quiet_frames = 0        # updates in a row with light torque and a still wheel
+    self._takeover_while_steering = False  # this takeover began with steering on and no turn signal
+    self._blinker_on = False               # turn signal as of the last update
+    self.waiting_for_hands_off = False     # the takeover is held only because the hands are still on the wheel
     # Hands-on wheel sensor (0x387): hands_on_wheel / hands_off_wheel are both False with no fresh reading
     self.hands_on_wheel = False
     self.hands_off_wheel = False
+    self._sensor_hands_on = False   # the latest fresh reading, without the holds
     self._hod_last_on_nanos = 0
     self._last_takeover_nanos = 0       # last frame a torque takeover was latched
     self._recent_angles = deque(maxlen=OVERRIDE_RATE_FRAMES + 1)   # wheel angle, for the release's stillness check
@@ -370,6 +378,7 @@ class CarState(CarStateBase):
     recent_on = recent_on or (fresh and after_takeover)
     self.hands_on_wheel = fresh and recent_on
     self.hands_off_wheel = fresh and detection == 2 and not recent_on
+    self._sensor_hands_on = detection == 1
 
   def _set_mads_arm(self, armed: bool) -> None:
     """Update the MADS-arm state + its Params sidechannel to sunnypilot MADS.
@@ -475,7 +484,8 @@ class CarState(CarStateBase):
     # 2026-10-26. So latch on once torque has stayed above OVERRIDE_STEER_TORQUE for OVERRIDE_TRIP_FRAMES (a
     # bump's spike is shorter) and only release once torque has
     # stayed below OVERRIDE_RELEASE_TORQUE for OVERRIDE_RELEASE_FRAMES: a clean grab and a
-    # clean release when the driver actually lets go.
+    # clean release when the driver actually lets go. Near centre, a hand still on the wheel also holds the
+    # release (see HANDBACK_CENTER_ANGLE in values.py).
     #
     # The capacitive hands-on sensor tightens this when it is sure the hands are off: a bump or road
     # kick through the column then needs OVERRIDE_HANDS_OFF_TORQUE held for longer. Both counters run
@@ -493,6 +503,12 @@ class CarState(CarStateBase):
     hands_off_torque = max(self.override_torque, OVERRIDE_HANDS_OFF_TORQUE)
     trip_torque = min(self.override_torque, OVERRIDE_HANDS_ON_TORQUE) if self.hands_on_wheel else self.override_torque
     self._torque_override_trip_frames_hands_off = self._torque_override_trip_frames_hands_off + 1 if tq > hands_off_torque else 0
+    # Only a takeover from sunnypilot's own steering waits. Steering switched on with a hand on the wheel starts
+    # at once, and with a turn signal on the push is a lane-change nudge that sunnypilot should carry on from.
+    if not self.mads_enabled or self._blinker_on:
+      self._takeover_while_steering = False
+    self._handback_quiet_frames = self._handback_quiet_frames + 1 if tq < OVERRIDE_RELEASE_TORQUE and wheel_still else 0
+    self.waiting_for_hands_off = False
     if tq > trip_torque:
       self._torque_override_trip_frames += 1
       self._torque_override_release_frames = 0
@@ -502,12 +518,17 @@ class CarState(CarStateBase):
         trip_frames = OVERRIDE_HANDS_ON_TRIP_FRAMES if self.hands_on_wheel else OVERRIDE_TRIP_FRAMES
         trip = self._torque_override_trip_frames >= trip_frames
       if trip:
+        if not self._torque_override_latch:
+          self._takeover_while_steering = self.mads_enabled and not self._blinker_on
         self._torque_override_latch = True
     elif self._torque_override_latch:
       if tq < OVERRIDE_RELEASE_TORQUE and wheel_still:
         self._torque_override_release_frames += 1
         if self._torque_override_release_frames >= OVERRIDE_RELEASE_FRAMES:
-          self._torque_override_latch = False
+          self.waiting_for_hands_off = (self._takeover_while_steering and self._sensor_hands_on and
+                                        abs(angle) < HANDBACK_CENTER_ANGLE and
+                                        self._handback_quiet_frames < HANDBACK_HANDS_ON_FRAMES)
+          self._torque_override_latch = self.waiting_for_hands_off
     if tq <= trip_torque:
       self._torque_override_trip_frames = 0
     torque_override = self._torque_override_latch
@@ -594,6 +615,7 @@ class CarState(CarStateBase):
     bcm335 = cp_pt.vl["BCM_0x335"]
     ret.leftBlinker, ret.rightBlinker = self.update_blinker_from_lamp(BLINKER_HOLD_FRAMES, bool(bcm335["BCM_LeTrunLampOutpCmd"]),
                                                                       bool(bcm335["BCM_RiTrunLampOutpCmd"]))
+    self._blinker_on = ret.leftBlinker or ret.rightBlinker
 
     # ---- Blind spot monitoring ----
     # BSM is authored by the OEM ADAS module on the cam-side bus (Bus.cam = bus 2).
