@@ -58,6 +58,8 @@ typedef struct {
   uint8_t south_held;  // Pressed frames of the current press, while short
   bool south_long;  // the current press has turned long (or invalid)
   uint8_t south_replay;  // Pressed frames left to hand on after a short press
+  bool go_tap_seen;
+  uint32_t go_tap_start;  // start of the last throttle tap shown to the ADAS (Autospeed moving off)
   uint8_t set_speed;  // ADAS_AccTrgSpdDisp (0x31C), 255 = none
   uint8_t resume_target;  // the set speed to roll to: the speed at the press, in the dash unit
   bool roll_press_prev;
@@ -581,6 +583,42 @@ static bool fisker_autospeed_on(void) {
   return FK.autospeed && FK.autospeed_on_seen && (safety_get_ts_elapsed(safety_ts, FK.autospeed_on_last) < FISKER_AUTOSPEED_ON_US);
 }
 
+// ---- Autospeed move-off tap (VCU_0x214, bus 0 -> ADAS only) ----
+// After a few seconds stopped the ADAS sits in its go prompt (11) or standstill wait (5) and only
+// leaves it when the driver taps the throttle. When Autospeed moves off by itself from there the
+// ACC, still waiting, drops out at ~12 mph (route 00000090, Dec 22: 11 -> 5 -> 10 -> 3 -> 7 -> 2).
+// So when Autospeed's own request turns to pulling away (a fresh swapped-in 0x121 above
+// FISKER_GO_TAP_ACCEL) in either state, the ADAS's copy of 0x214 shows a short, light tap
+// (VCU_APSPerc 4.8 % for 150 ms; real taps of 4.4 % took 11 -> 3 in ~100 ms, route 0000008e
+// seg 20). Never with the brake pressed or out of a forward gear, at most once a second, and a
+// real pedal press above it passes unchanged. The VCU never sees this: only the copy of the
+// VCU's 0x214 forwarded to the ADAS changes (E2E DataID 18; the SecOC bytes on this bus are zero).
+#define FISKER_GO_TAP_ACCEL     33183    // +0.2 m/s^2 (Autospeed holds at -0.4 while stopped)
+#define FISKER_GO_TAP_APS       12U      // 4.8 % at 0.4 %/bit
+#define FISKER_GO_TAP_US        150000U
+#define FISKER_GO_TAP_GAP_US    1000000U
+#define FISKER_GO_TAP_FRESH_US  50000U
+#define FISKER_0x214_DATA_ID    18U
+
+static void fisker_go_tap(CANPacket_t *to_send) {
+  uint32_t now = safety_ts;
+  bool waiting = (FK.adas_cc_state == FISKER_ACC_STATE_STANDSTILL) || (FK.adas_cc_state == FISKER_ACC_STATE_GO_PROMPT);
+  bool pulling = FK.accel_sub_seen && (safety_get_ts_elapsed(now, FK.accel_last_sub_ts) < FISKER_GO_TAP_FRESH_US) &&
+                 (FK.accel_last_sub > FISKER_GO_TAP_ACCEL);
+  bool in_tap = FK.go_tap_seen && (safety_get_ts_elapsed(now, FK.go_tap_start) < FISKER_GO_TAP_US);
+  bool may_start = !FK.go_tap_seen || (safety_get_ts_elapsed(now, FK.go_tap_start) >= FISKER_GO_TAP_GAP_US);
+  bool ok = fisker_autospeed_on() && safety.controls_allowed && !safety.brake_pressed && FK.gear_forward;
+  if (ok && !in_tap && may_start && waiting && pulling) {
+    FK.go_tap_start = now;
+    FK.go_tap_seen = true;
+    in_tap = true;
+  }
+  if (ok && in_tap && (to_send->data[6] < FISKER_GO_TAP_APS)) {
+    to_send->data[6] = FISKER_GO_TAP_APS;   // VCU_APSPerc 55|8
+    to_send->data[0] = fisker_crc8_j1850(FISKER_0x214_DATA_ID, &to_send->data[1], 7);
+  }
+}
+
 static bool fisker_hold_south(CANPacket_t *to_send) {
   uint8_t south = to_send->data[4] & 0x03U;                // MFS_RiBtnSouth 33|2
   bool modified = false;
@@ -1036,6 +1074,7 @@ static bool fisker_fwd_modify(CANPacket_t *to_send) {
     uint8_t gear = to_send->data[3] & 0x0FU;
     FK.gear_forward = (gear == 4U) || (gear == 6U) || (gear == 7U);
     fisker_update_acc_fault_filter();
+    fisker_go_tap(to_send);
   }
   if ((to_send->addr == 0x317U) && (to_send->bus == 2U)) {
     fisker_filter_dash_warnings(to_send);
@@ -1151,6 +1190,8 @@ static safety_config fisker_init(uint16_t param) {
   FK.south_held = 0U;
   FK.south_long = false;
   FK.south_replay = 0U;
+  FK.go_tap_seen = false;
+  FK.go_tap_start = 0U;
   FK.set_speed = 255U;
   FK.resume_target = 0U;
   FK.roll_press_prev = false;

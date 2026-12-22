@@ -258,5 +258,123 @@ class TestFiskerAutospeed(unittest.TestCase):
     self.assertEqual(pkt.data[5], 0xAA)
 
 
+def crc8_j1850(data_id, data):
+  def shift(c):
+    for _ in range(8):
+      c = ((c << 1) ^ 0x1D) & 0xFF if c & 0x80 else (c << 1) & 0xFF
+    return c
+  c = shift(data_id)
+  for b in data:
+    c = shift(c ^ b)
+  return c
+
+
+def vcu_0x214(aps=0, gear=4, alive=3):
+  """A VCU_0x214-shaped payload as the comma sees it on ADASBUS (route 0000008e): APSPerc 55|8 (byte 6),
+  GearSig 27|4, alive counter 11|4, E2E DataID 18 over bytes 1-7, SecOC bytes zero."""
+  d = bytearray.fromhex("003054540004000000000000ffffffff")
+  d[1] = (d[1] & 0xF0) | (alive & 0x0F)
+  d[3] = (d[3] & 0xF0) | (gear & 0x0F)
+  d[6] = aps
+  d[0] = crc8_j1850(18, d[1:8])
+  return bytes(d)
+
+
+class TestFiskerGoTap(TestFiskerAutospeed):
+  """Autospeed moving off from the ADAS's standstill wait (5) or go prompt (11): the ADAS's copy of 0x214 shows a
+  short throttle tap, so the ACC leaves the wait instead of dropping out once the car moves (route 00000090)."""
+  def setUp(self):
+    super().setUp()
+    self._init(AUTOSPEED, acc_state=11)
+
+  def _autospeed_on(self):
+    self.assertFalse(self.safety.safety_tx_hook(libsafety_py.make_CANPacket(0x614, 1, bytes(8))))
+
+  def _vcu(self, **kw):
+    """0x214 on its way to the ADAS: (APSPerc the ADAS gets, checksum ok)."""
+    pkt = libsafety_py.make_CANPacket(0x214, 0, vcu_0x214(**kw))
+    self.assertTrue(self.safety.safety_fwd_modify_hook(pkt))
+    d = bytes(pkt.data[0:16])
+    return d[6], d[0] == crc8_j1850(18, d[1:8])
+
+  def _cycle(self, cand, autospeed=True, **kw):
+    """One 10 ms cycle: Autospeed on, our candidate, the Hydra's 0x121 (at -0.3), then the VCU's 0x214."""
+    if autospeed:
+      self._autospeed_on()
+    self._cand(cand)
+    self._hydra(-0.3)
+    out = self._vcu(**kw)
+    self._next()
+    return out
+
+  def _stopped_then_pull(self, **kw):
+    """Holding at -0.4, then ramping to +0.8; the APSPerc the ADAS got each frame of the ramp."""
+    self._autospeed_on()
+    self._ramp_to(-0.3, -0.4)
+    out, accel = [], -0.4
+    while accel < 0.8 - 1e-6:
+      accel = min(0.8, accel + 0.05)
+      out.append(self._cycle(accel, **kw))
+    out += [self._cycle(0.8, **kw) for _ in range(30)]
+    return out
+
+  def test_tap_when_pulling_away(self):
+    for state in (5, 11):
+      with self.subTest(state=state):
+        self._init(AUTOSPEED, acc_state=state)
+        out = self._stopped_then_pull()
+        taps = [aps for aps, _ in out]
+        self.assertTrue(all(ok for _, ok in out), "checksum redone")
+        first = taps.index(12)
+        self.assertEqual(taps[first:first + 15], [12] * 15, "150 ms")
+        self.assertTrue(all(a == 0 for a in taps[:first]), "nothing while holding")
+        self.assertEqual(taps[first + 15], 0)
+
+  def test_no_tap_while_holding(self):
+    self._autospeed_on()
+    self._ramp_to(-0.3, -0.4)
+    for _ in range(50):
+      self.assertEqual(self._cycle(-0.4)[0], 0)
+    for _ in range(50):
+      self.assertEqual(self._cycle(0.1)[0], 0, "a small positive request isn't pulling away")
+
+  def test_once_a_second(self):
+    taps = [aps for aps, _ in self._stopped_then_pull()] + [self._cycle(0.8)[0] for _ in range(150)]
+    starts = [i for i in range(1, len(taps)) if taps[i] == 12 and taps[i - 1] == 0]
+    self.assertEqual(len(starts), 2, "taps again while the ADAS still waits")
+    self.assertIn(starts[1] - starts[0], (100, 101), "no sooner than 1 s after the first")
+
+  def test_no_tap_once_active(self):
+    self._init(AUTOSPEED, acc_state=3)
+    self.assertNotIn(12, [aps for aps, _ in self._stopped_then_pull()])
+
+  def test_no_tap_with_autospeed_off(self):
+    self._autospeed_on()
+    self._ramp_to(-0.3, -0.4)
+    self.t += 600_000
+    self.safety.set_timer(self.t)
+    for accel in (-0.3, -0.2, -0.1, 0.0, 0.1, 0.2, 0.3, 0.4, 0.5):
+      self.assertEqual(self._cycle(accel, autospeed=False)[0], 0)
+
+  def test_no_tap_out_of_forward_gear(self):
+    for gear in (1, 2, 3):   # P R N
+      with self.subTest(gear=gear):
+        self._init(AUTOSPEED, acc_state=11)
+        self.assertNotIn(12, [aps for aps, _ in self._stopped_then_pull(gear=gear)])
+
+  def test_no_tap_with_brake(self):
+    self._autospeed_on()
+    self._ramp_to(-0.3, -0.4)
+    d = bytearray(8)
+    d[1] = 0x40
+    self.safety.safety_rx_hook(common.make_msg(0, 0x318, dat=bytes(d)))
+    for accel in (0.0, 0.3, 0.5, 0.8):
+      self.assertEqual(self._cycle(accel)[0], 0)
+
+  def test_real_pedal_passes(self):
+    out = self._stopped_then_pull(aps=40)
+    self.assertTrue(all(aps == 40 for aps, _ in out), "the driver's own press is never lowered")
+
+
 if __name__ == "__main__":
   unittest.main()
