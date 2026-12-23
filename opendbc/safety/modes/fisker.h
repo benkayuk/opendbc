@@ -292,8 +292,8 @@ static void fisker_update_cruise(void) {
 // window of fully-stamped 0x121 payloads as 0x521 on bus 1 (buffered, never sent), and fisker_fwd_modify
 // swaps the one matching the Hydra's counters in for the Hydra's own frame on its way to the VCU, only when
 // ALL of these hold:
-//  * ACC Active (ADAS_Sts_ACC_ICC 3, not Override) or in its standstill wait (5 or the go prompt 11), and controls allowed. In the
-//    wait the ADAS holds the car and needs the driver to move off, but still reports longitudinal control
+//  * ACC Active (ADAS_Sts_ACC_ICC 3, not Override) or holding at a standstill (5, 6 or 11), and controls allowed. There
+//    the ADAS holds the car and needs the driver to move off, but still reports longitudinal control
 //    active to the VCU (ADAS_LgtCtrl_Sts 3; route 00000028 seg 8), so Autospeed moves off itself
 //  * both frames ADAS_LgtCtrl_AccelVld Valid
 //  * the Hydra has not asked for AEB, brake pre-fill, a brake jerk or HBA on 0x118 in the last second:
@@ -313,7 +313,8 @@ static void fisker_update_cruise(void) {
 #define FISKER_ACCEL_HARD_BRAKE      29701    // -1.5 m/s^2
 #define FISKER_ACCEL_BRAKE_MARGIN    615      //  0.3 m/s^2
 #define FISKER_ACC_STATE_ACTIVE      3
-#define FISKER_ACC_STATE_STANDSTILL  5   // the ADAS's standstill wait (~5 s after stopping): it holds, and won't move off itself
+#define FISKER_ACC_STATE_STANDSTILL  5   // Standstill_active (~5 s after stopping): the ADAS holds, and won't move off itself
+#define FISKER_ACC_STATE_WAIT        6   // Standstill_wait: the same hold, 25 s later (route 00000096 seg 23)
 #define FISKER_ACC_STATE_GO_PROMPT   11  // Standstill_GoNotification: still holding, asking the driver to move off (route 0000008e)
 
 static int fisker_get_accel(const uint8_t *data) {
@@ -344,11 +345,16 @@ static bool fisker_accel_step_ok(int accel, int ref) {
   return (accel >= (ref - FISKER_ACCEL_STEP)) && (accel <= (ref + FISKER_ACCEL_STEP));
 }
 
+// The ADAS holds the car at a standstill and waits for the driver to move off
+static bool fisker_acc_holding(void) {
+  return (FK.adas_cc_state == FISKER_ACC_STATE_STANDSTILL) || (FK.adas_cc_state == FISKER_ACC_STATE_WAIT) ||
+         (FK.adas_cc_state == FISKER_ACC_STATE_GO_PROMPT);
+}
+
 static void fisker_autospeed_modify(CANPacket_t *to_send) {
   uint32_t now = safety_ts;
   int emitted = fisker_get_accel(to_send->data);
-  bool acc_on = (FK.adas_cc_state == FISKER_ACC_STATE_ACTIVE) || (FK.adas_cc_state == FISKER_ACC_STATE_STANDSTILL) ||
-                (FK.adas_cc_state == FISKER_ACC_STATE_GO_PROMPT);
+  bool acc_on = (FK.adas_cc_state == FISKER_ACC_STATE_ACTIVE) || fisker_acc_holding();
   if (safety.controls_allowed && acc_on &&
       fisker_accel_valid(to_send->data) && !fisker_emergency_active()) {
     const FiskerCandidate *c = fisker_cand_find(FK.accel_cand, to_send);
@@ -611,13 +617,12 @@ static bool fisker_autospeed_on(void) {
 // Starts a tap when due; true while one runs
 static bool fisker_go_tap_active(void) {
   uint32_t now = safety_ts;
-  bool waiting = (FK.adas_cc_state == FISKER_ACC_STATE_STANDSTILL) || (FK.adas_cc_state == FISKER_ACC_STATE_GO_PROMPT);
   bool pulling = FK.accel_sub_seen && (safety_get_ts_elapsed(now, FK.accel_last_sub_ts) < FISKER_GO_TAP_FRESH_US) &&
                  (FK.accel_last_sub > FISKER_GO_TAP_ACCEL);
   bool in_tap = FK.go_tap_seen && (safety_get_ts_elapsed(now, FK.go_tap_start) < FISKER_GO_TAP_US);
   bool may_start = !FK.go_tap_seen || (safety_get_ts_elapsed(now, FK.go_tap_start) >= FISKER_GO_TAP_GAP_US);
   bool ok = fisker_autospeed_on() && safety.controls_allowed && !safety.brake_pressed && FK.gear_forward;
-  if (ok && may_start && waiting && pulling) {
+  if (ok && may_start && fisker_acc_holding() && pulling) {
     FK.go_tap_start = now;
     FK.go_tap_seen = true;
     in_tap = true;

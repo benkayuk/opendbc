@@ -216,7 +216,7 @@ class TestCarstate(unittest.TestCase):
     assert events == [e for name in expected for e in want[name]]
 
   @parameterized("autospeed,acc_state,standstill", [(False, 5, True), (True, 5, False), (True, 11, False), (False, 11, True),
-                                                      (True, 6, True), (False, 3, False)])
+                                                      (True, 6, False), (False, 6, True), (False, 3, False)])
   def test_standstill_wait_with_autospeed(self, autospeed, acc_state, standstill):
     # Autospeed moves off from the ADAS's standstill wait itself, so sunnypilot mustn't wait for a resume there
     CS, parsers, packer = make_carstate(autospeed=autospeed)

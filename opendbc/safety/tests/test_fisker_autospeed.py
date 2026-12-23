@@ -207,15 +207,15 @@ class TestFiskerAutospeed(unittest.TestCase):
     self.assertTrue(self._step(1.0, 0.95)[2])
 
   def test_only_while_acc_active(self):
-    for state in (0, 2, 4, 6, 9, 10):
+    for state in (0, 2, 4, 7, 8, 9, 10):
       with self.subTest(state=state):
         self._init(AUTOSPEED, acc_state=state)
         self._step(0.5, None)
         self.assertFalse(self._step(0.5, 0.45)[2])
 
   def test_moves_off_from_the_standstill_wait(self):
-    # ACC_ICC 5 (wait) and 11 (go prompt): the ADAS holds the car and waits for the driver; Autospeed moves off itself
-    for state in (5, 11):
+    # ACC_ICC 5 and 6 (wait) and 11 (go prompt): the ADAS holds the car and waits for the driver; Autospeed moves off itself
+    for state in (5, 6, 11):
       with self.subTest(state=state):
         self._init(AUTOSPEED, acc_state=state)
         self._ramp_to(-0.3, -0.4)
@@ -292,7 +292,7 @@ def vcu_0x1ba(aps=0, grdt=0, alive=3):
 
 
 class TestFiskerGoTap(TestFiskerAutospeed):
-  """Autospeed moving off from the ADAS's standstill wait (5) or go prompt (11): the ADAS's copy of 0x214 shows a
+  """Autospeed moving off from the ADAS's standstill wait (5, 6) or go prompt (11): the ADAS's copy of 0x214 shows a
   short throttle tap, so the ACC leaves the wait instead of dropping out once the car moves (route 00000090)."""
   def setUp(self):
     super().setUp()
@@ -353,7 +353,7 @@ class TestFiskerGoTap(TestFiskerAutospeed):
     return out
 
   def test_tap_when_pulling_away(self):
-    for state in (5, 11):
+    for state in (5, 6, 11):
       with self.subTest(state=state):
         self._init(AUTOSPEED, acc_state=state)
         out = self._stopped_then_pull()

@@ -16,7 +16,7 @@ emergency request or the ACC leaving Active hand back at once.
 Stopping and holding: the Hydra holds the car at a standstill with ADAS_0x121 alone, asking for about -0.3 m/s²
 (route 00000028 seg 8: 27 s behind a stopped lead, ADAS_ESP_StandstillReq never set), so Autospeed stops the car and
 holds it the same way, through sunnypilot's stopping state (CP.stopAccel). After ~5 s at a standstill the Hydra goes
-from Active to its standstill wait (ADAS_Sts_ACC_ICC 5), where it would need the driver to move off (the car ignores
+from Active to its standstill wait (ADAS_Sts_ACC_ICC 5, and 6 after another 25 s), where it would need the driver to move off (the car ignores
 the roller press; routes 0000008b/8c). It still reports longitudinal control active to the VCU there, so Autospeed
 keeps its request in place through the wait (carstate doesn't report it as cruise standstill) and moves off itself.
 """

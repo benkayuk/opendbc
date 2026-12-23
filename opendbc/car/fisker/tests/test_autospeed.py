@@ -203,7 +203,7 @@ class TestAutospeedCandidates(unittest.TestCase):
     self.assertAlmostEqual(out[0], -1.0 + STEP, msg="switched off (active=False): back to the Hydra's at the jerk limit")
 
   def test_candidates_in_the_standstill_wait(self):
-    for state in (5, 11):
+    for state in (5, 6, 11):
       CS, cands = self.run_controller(acc_state=state)
       assert len(cands) == 11 and CS.autospeed_state == AutospeedState.active
 
