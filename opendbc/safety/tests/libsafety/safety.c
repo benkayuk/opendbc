@@ -431,12 +431,24 @@ void init_tests(void){
 }
 
 // fork: the Fisker mode keeps its own state per safety copy, both must stay the same
+static const FiskerState *get_fisker_state(bool copy_b) {
+  current_copy = copy_b ? &safety_b : &safety_a;
+  const FiskerState *state = &FK;
+  current_copy = &safety_a;
+  return state;
+}
+
 bool fisker_states_equal(void) {
-  const uint8_t *a = (const uint8_t *)&fisker_states[0];
-  const uint8_t *b = (const uint8_t *)&fisker_states[1];
+  const uint8_t *a = (const uint8_t *)get_fisker_state(false);
+  const uint8_t *b = (const uint8_t *)get_fisker_state(true);
   bool equal = true;
   for (uint32_t i = 0U; i < sizeof(FiskerState); i++) {
     equal = equal && (a[i] == b[i]);
   }
   return equal;
+}
+
+// how many states copy B's is after copy A's
+int fisker_state_offset(void) {
+  return (int)(get_fisker_state(true) - get_fisker_state(false));
 }

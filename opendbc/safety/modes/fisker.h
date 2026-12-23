@@ -86,8 +86,12 @@ typedef struct {
   uint8_t dash_unit;  // ICC_DispVehSpdUnit 0=KMH 1=MPH, until seen unknown
 } FiskerState;
 
-static FiskerState fisker_states[2];
-#define FK (fisker_states[(current_copy == &safety_b) ? 1 : 0])
+static FiskerState *fisker_state(void) {
+  static FiskerState fisker_states[2];
+  return &fisker_states[(current_copy == &safety_b) ? 1 : 0];
+}
+
+#define FK (*fisker_state())
 
 // Fisker Ocean — angle steering control, AUTOSAR "Short SecOC" on the
 // actuator commands. Panda enforces signal-level bounds and rate limits; it does
@@ -207,32 +211,32 @@ static bool fisker_cand_fresh(const FiskerCandidate *c) {
 // empty or stale one, else the oldest. Stale slots of this wire counter are emptied first, so a
 // candidate never outlives the timer's wrap (every counter comes round each 0.64 s while armed).
 static FiskerCandidate *fisker_cand_slot(FiskerCandidate pool[64][FISKER_CAND_SLOTS], uint8_t byte4, uint8_t alive) {
-  FiskerCandidate *slots = pool[(byte4 >> 2) & 0x3FU];
+  const uint32_t w = ((uint32_t)byte4 >> 2) & 0x3FU;
   FiskerCandidate *pick = NULL;
   for (uint32_t i = 0U; i < FISKER_CAND_SLOTS; i++) {
-    if (!fisker_cand_fresh(&slots[i])) {
-      slots[i].used = false;
+    if (!fisker_cand_fresh(&pool[w][i])) {
+      pool[w][i].used = false;
     }
   }
   for (uint32_t i = 0U; i < FISKER_CAND_SLOTS; i++) {
-    if (slots[i].used && (slots[i].byte4 == byte4) && (slots[i].alive == alive)) {
-      pick = &slots[i];
+    if (pool[w][i].used && (pool[w][i].byte4 == byte4) && (pool[w][i].alive == alive)) {
+      pick = &pool[w][i];
       break;
     }
   }
   if (pick == NULL) {
     for (uint32_t i = 0U; i < FISKER_CAND_SLOTS; i++) {
-      if (!fisker_cand_fresh(&slots[i])) {
-        pick = &slots[i];
+      if (!fisker_cand_fresh(&pool[w][i])) {
+        pick = &pool[w][i];
         break;
       }
     }
   }
   if (pick == NULL) {
-    pick = &slots[0];
+    pick = &pool[w][0];
     for (uint32_t i = 1U; i < FISKER_CAND_SLOTS; i++) {
-      if (safety_get_ts_elapsed(safety_ts, slots[i].rx_ts) > safety_get_ts_elapsed(safety_ts, pick->rx_ts)) {
-        pick = &slots[i];
+      if (safety_get_ts_elapsed(safety_ts, pool[w][i].rx_ts) > safety_get_ts_elapsed(safety_ts, pick->rx_ts)) {
+        pick = &pool[w][i];
       }
     }
   }
@@ -257,12 +261,12 @@ static FiskerCandidate *fisker_cand_store(FiskerCandidate pool[64][FISKER_CAND_S
 // reset flag), so a candidate from the wrong GW-reset window is never emitted, and the alive
 // counter, so the receiver's E2E sequence continues OEM's. NULL if there is none.
 static const FiskerCandidate *fisker_cand_find(FiskerCandidate pool[64][FISKER_CAND_SLOTS], const CANPacket_t *oem) {
-  const FiskerCandidate *slots = pool[(oem->data[4] >> 2) & 0x3FU];
+  const uint32_t w = ((uint32_t)oem->data[4] >> 2) & 0x3FU;
   const FiskerCandidate *c = NULL;
   for (uint32_t i = 0U; i < FISKER_CAND_SLOTS; i++) {
-    if (fisker_cand_fresh(&slots[i]) && (slots[i].byte4 == oem->data[4]) &&
-        (slots[i].alive == fisker_get_alive(oem->data))) {
-      c = &slots[i];
+    if (fisker_cand_fresh(&pool[w][i]) && (pool[w][i].byte4 == oem->data[4]) &&
+        (pool[w][i].alive == fisker_get_alive(oem->data))) {
+      c = &pool[w][i];
       break;
     }
   }
@@ -667,9 +671,9 @@ static bool fisker_go_tap_active(void) {
   bool pulling = FK.accel_sub_seen && (safety_get_ts_elapsed(now, FK.accel_last_sub_ts) < FISKER_GO_TAP_FRESH_US) &&
                  (FK.accel_last_sub > FISKER_GO_TAP_ACCEL);
   bool in_tap = FK.go_tap_seen && (safety_get_ts_elapsed(now, FK.go_tap_start) < FISKER_GO_TAP_US);
-  bool may_start = !FK.go_tap_seen || (safety_get_ts_elapsed(now, FK.go_tap_start) >= FISKER_GO_TAP_GAP_US);
+  bool may_start = !FK.go_tap_seen;   // shut by fisker_close_windows FISKER_GO_TAP_GAP_US after the last one
   bool ok = fisker_autospeed_on() && safety.controls_allowed && !safety.brake_pressed && FK.gear_forward;
-  if (ok && !in_tap && may_start && waiting && pulling) {
+  if (ok && may_start && waiting && pulling) {
     FK.go_tap_start = now;
     FK.go_tap_seen = true;
     in_tap = true;
@@ -678,6 +682,7 @@ static bool fisker_go_tap_active(void) {
 }
 
 static void fisker_go_tap(CANPacket_t *to_send) {
+  const uint8_t tap_gradient = FISKER_GO_TAP_GRDT;
   if (fisker_go_tap_active()) {
     if (to_send->addr == 0x214U) {
       if (to_send->data[6] < FISKER_GO_TAP_APS) {
@@ -687,8 +692,8 @@ static void fisker_go_tap(CANPacket_t *to_send) {
     } else if (to_send->data[2] < FISKER_GO_TAP_APS) {
       to_send->data[2] = FISKER_GO_TAP_APS;   // VCU_DrvrAPSPerc 16|8
       bool rising = safety_get_ts_elapsed(safety_ts, FK.go_tap_start) < FISKER_GO_TAP_RISE_US;
-      if (rising && (to_send->data[7] < FISKER_GO_TAP_GRDT)) {
-        to_send->data[7] = FISKER_GO_TAP_GRDT;   // VCU_DrvrAPSGrdt 56|8
+      if (rising && (to_send->data[7] < tap_gradient)) {
+        to_send->data[7] = tap_gradient;   // VCU_DrvrAPSGrdt 56|8
       }
       to_send->data[0] = fisker_crc8_j1850(FISKER_0x1BA_DATA_ID, &to_send->data[1], 7);
     } else {
@@ -850,7 +855,7 @@ static bool fisker_roll_resume(CANPacket_t *to_send) {
       }
     } else if (FK.resume == FISKER_RESUME_CLICK) {
       // a click is one frame with the roller moved one step, then one at rest
-      if ((FK.resume_frames & 1U) == 0U) {
+      if (FK.resume_frames == 0U) {
         to_send->data[5] = (uint8_t)((to_send->data[5] & 0xC0U) | (FK.resume_up ? 0x01U : 0x08U));
         modified = true;
         FK.resume_clicks--;
@@ -860,7 +865,7 @@ static bool fisker_roll_resume(CANPacket_t *to_send) {
       } else {
       }
       if (FK.resume == FISKER_RESUME_CLICK) {
-        FK.resume_frames++;
+        FK.resume_frames ^= 1U;
       }
     } else if (FK.resume == FISKER_RESUME_SETTLE) {
       if (FK.resume_trigger == FISKER_TRIGGER_NONE) {   // no clicks while North/East is still held
@@ -1038,12 +1043,11 @@ static void fisker_rx_hook(const CANPacket_t *msg) {
   // safety.acc_main_on is intentionally NOT set from either cruise state on fisker (the
   // full 2-step-ACC rationale applies to both sources: RiBtnNorth → cc_state 0→2 must not falling-edge MADS, and brake → 3→2
   // must not disengage MADS while steering_mode_on_brake=Remain Active).
-  if (msg->bus == 2U) {
-    if (msg->addr == 0x313U) {
-      FK.adas_cc_state = msg->data[4] & 0x0FU;
-      fisker_update_cruise();
-      fisker_update_acc_fault_filter();
-    }
+  // Its rx check is on bus 2, so it never gets here from another bus.
+  if (msg->addr == 0x313U) {
+    FK.adas_cc_state = msg->data[4] & 0x0FU;
+    fisker_update_cruise();
+    fisker_update_acc_fault_filter();
   }
 }
 
@@ -1071,6 +1075,7 @@ static bool fisker_tx_hook(const CANPacket_t *msg) {
 
   fisker_close_windows();
 
+  // Only frames in the TX list get here, so each address below is always on its listed bus.
   bool tx = true;
 
   // Steering angle command (0x1D0). 0x1D0 carries no explicit enable bit, so the
@@ -1106,7 +1111,7 @@ static bool fisker_tx_hook(const CANPacket_t *msg) {
   // the wire — fisker_fwd_modify is the only consumer. The cost is one rejected-frame
   // echo per candidate in the host's can stream. A candidate whose angle fails the check
   // is buffered with ok=false and will be skipped (gap), never emitted.
-  if ((msg->addr == FISKER_LAT_CANDIDATE_ADDR) && (msg->bus == 1U)) {
+  if (msg->addr == FISKER_LAT_CANDIDATE_ADDR) {
     int raw_angle = (msg->data[2] << 8) | msg->data[3];
     int desired_angle = raw_angle - FISKER_ANGLE_ZERO_CAN;
     bool angle_ok = !steer_angle_cmd_checks(desired_angle, safety.controls_allowed || safety.controls_allowed_lateral, FISKER_STEERING_LIMITS);
@@ -1123,7 +1128,7 @@ static bool fisker_tx_hook(const CANPacket_t *msg) {
   // 0x121 candidate pool for Autospeed (0x521 on bus 1; only in the TX list with the Autospeed
   // flag). Buffered and rejected like 0x5D0; fisker_autospeed_modify does the checks against the
   // Hydra's own frame.
-  if ((msg->addr == FISKER_ACCEL_CANDIDATE_ADDR) && (msg->bus == 1U)) {
+  if (msg->addr == FISKER_ACCEL_CANDIDATE_ADDR) {
     int cand_accel = fisker_get_accel(msg->data);
     bool accel_ok = fisker_accel_valid(msg->data) && (cand_accel >= FISKER_ACCEL_MIN) && (cand_accel <= FISKER_ACCEL_MAX);
     const FiskerCandidate *c = fisker_cand_store(FK.accel_cand, msg, accel_ok);
@@ -1133,7 +1138,7 @@ static bool fisker_tx_hook(const CANPacket_t *msg) {
   }
 
   // Autospeed switched on (0x614 on bus 1, only in the TX list with the Autospeed flag): rejected, see fisker_autospeed_on
-  if ((msg->addr == FISKER_AUTOSPEED_ON_ADDR) && (msg->bus == 1U)) {
+  if (msg->addr == FISKER_AUTOSPEED_ON_ADDR) {
     FK.autospeed_on_last = safety_ts;
     FK.autospeed_on_seen = true;
     tx = false;
@@ -1141,21 +1146,21 @@ static bool fisker_tx_hook(const CANPacket_t *msg) {
 
   // ICC settings spoof (0x52A, bus 2): record the TX timestamp so the fwd_hook knows
   // whether the ICC's own 0x52A should still be blocked bus 0 -> bus 2.
-  if ((msg->addr == 0x52AU) && (msg->bus == 2U)) {
+  if (msg->addr == 0x52AU) {
     FK.icc_settings_tx_last = safety_ts;
     FK.icc_settings_active = true;
     FK.icc_lka_setting_sent = msg->data[2] & 0x03U;  // ICC_LKASetting 17|2
   }
   // ICC_0x35B settings relay (bus 2): record the TX timestamp so the fwd_hook knows
   // whether the ICC's own 0x35B should still be blocked bus 0 -> bus 2.
-  if ((msg->addr == 0x35BU) && (msg->bus == 2U)) {
+  if (msg->addr == 0x35BU) {
     FK.icc_0x35b_tx_last = safety_ts;
     FK.icc_0x35b_tx_seen = true;
   }
   // Lateral activation (0x1C0, bus 0): record the TX timestamp so the fwd_hook keeps
   // blocking OEM 0x1C0 bus 2 → bus 0 across the engaged window and the fade. (0x1D0 is
   // now handled by the candidate pool above, not a direct bus-0 TX.)
-  if ((msg->addr == 0x1C0U) && (msg->bus == 0U)) {
+  if (msg->addr == 0x1C0U) {
     FK.lat_tx_last = safety_ts;
     FK.lat_tx_active = true;
   }
@@ -1303,6 +1308,9 @@ static safety_config fisker_init(uint16_t param) {
   FK.roll_press_prev = false;
   FK.roll_cancel = false;
   FK.roll_as_north = false;
+  FK.north_prev = false;
+  FK.resume_east_prev = false;
+  FK.resume_trigger = FISKER_TRIGGER_NONE;
   FK.resume = FISKER_RESUME_IDLE;
   FK.resume_frames = 0U;
   FK.resume_clicks = 0U;
