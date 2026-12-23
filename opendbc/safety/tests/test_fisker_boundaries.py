@@ -132,6 +132,16 @@ class TestFiskerPool(FiskerTest):
     self._time(T0 + 60_000)
     self.assertEqual(self._tag(2, 5), 0xAA)
 
+  def test_same_counter_other_freshness_bits_kept_apart(self):
+    for low in range(4):
+      dat = self._frame(1, 5, 0x50 + low)
+      dat[4] |= low
+      self.assertFalse(self._tx(0x5D0, 1, dat))
+    for low in range(4):
+      dat = self._frame(1, 5, 0xAA)
+      dat[4] |= low
+      self.assertEqual(self._fwd(0x1D0, 2, dat)[1][5], 0x50 + low)
+
   def test_resend_overwrites_its_own_slot(self):
     self._cand(1, 5, 0x50)
     self._cand(1, 5, 0x51)
@@ -250,6 +260,37 @@ class TestFiskerAutospeedLimits(FiskerTest):
     self.assertTrue(self._step(ours, ours))
     self.assertTrue(self._step(ours - BRAKE_MARGIN, ours), "exactly the margin isn't harder")
     self.assertFalse(self._step(ours - BRAKE_MARGIN - 1, ours))
+
+  def test_emergency_hold_limit(self):
+    self._step(32000)
+    self.assertTrue(self._step(32000, 32000))
+    start = self.t
+    self._fwd(0x118, 2, [0, 0, 0, 0, 0, 1, 0, 0])
+    self._time(start + 999_999)
+    self.assertFalse(self._step(32000, 32000))
+    self._time(start + 1_000_000)
+    self.assertTrue(self._step(32000, 32000))
+
+  def test_resume_limit(self):
+    for dt, swapped in ((249_999, True), (250_000, False)):
+      with self.subTest(dt=dt):
+        self._init(AUTOSPEED)
+        self._acc(3)
+        self._step(32000)
+        start = self.t
+        self.assertTrue(self._step(32000, 32000))
+        self._step(33000)   # a missed candidate: the ADAS's own request goes out
+        self._time(start + dt)
+        self.assertEqual(self._step(33000, 32000), swapped)
+
+  def test_on_signal_limit(self):
+    self._autospeed_on()
+    self._acc(11)
+    warn = [0, 0, 4 << 3, 15, 0, 0, 0, 0]   # hidden only while Autospeed is on
+    self._time(T0 + 499_999)
+    self.assertEqual(self._fwd(0x317, 2, warn)[1][3], 0)
+    self._time(T0 + 500_000)
+    self.assertEqual(self._fwd(0x317, 2, warn)[1][3], 15)
 
   # the move-off tap
   def _pull(self, accel):

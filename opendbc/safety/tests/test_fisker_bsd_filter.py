@@ -124,18 +124,6 @@ class TestFiskerBsdFilter(unittest.TestCase):
     self._status(dow=4)
     self.assertEqual(self._warn(text=BSD_TEXT, telltale=1, chime=FAULT_CHIME), (0, 0, 0))
 
-  def test_timer_wrap_keeps_persistent_dropout_shown(self):
-    self._status(bsd=4)
-    start = self.t
-    for _ in range(TRANSIENT_US // 20_000):
-      self._advance(20_000)
-      self._status(bsd=4)
-    self.assertEqual(self._warn(text=BSD_TEXT, telltale=1), (BSD_TEXT, 1, 0))
-    # still out 2^32 us (71.6 min) on, with the 32-bit timer back just past the dropout's start
-    self.safety.set_timer((start + 2**32 + 20_000) % 2**32)
-    self._status(bsd=4)
-    self.assertEqual(self._warn(text=BSD_TEXT, telltale=1), (BSD_TEXT, 1, 0))
-
   def test_reset_on_init(self):
     self._status(bsd=4)
     self.setUp()

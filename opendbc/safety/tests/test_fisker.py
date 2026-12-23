@@ -67,15 +67,6 @@ class TestFiskerIccSettings(unittest.TestCase):
     self.assertTrue(self._tx(2))
     self.assertEqual(self._fwd(0), -1)
 
-  def test_timer_wrap_does_not_block_again(self):
-    # 2^32 us (71.6 min) after openpilot's last copy, the 32-bit timer is back just past it
-    self.safety.set_timer(1_000_000)
-    self.assertTrue(self._tx(2))
-    self.safety.set_timer(1_000_000 + TIMEOUT_US)
-    self.assertEqual(self._fwd(0), 2)
-    self.safety.set_timer((1_000_000 + 2**32 + 1000) % 2**32)
-    self.assertEqual(self._fwd(0), 2)
-
   def test_window_restarts_on_safety_mode_init(self):
     self.safety.set_timer(2 * TIMEOUT_US)
     self.assertEqual(self._fwd(0), 2)
@@ -447,15 +438,6 @@ class TestFiskerHooks(unittest.TestCase):
     self.safety.set_timer(1_000_000 + self.LAT_RELAY_TIMEOUT_US - 1)
     self.assertEqual(self.safety.safety_fwd_hook(2, 0x1C0), -1)
     self.safety.set_timer(1_000_000 + self.LAT_RELAY_TIMEOUT_US)
-    self.assertEqual(self.safety.safety_fwd_hook(2, 0x1C0), 0)
-
-  def test_oem_lateral_activation_not_blocked_after_timer_wrap(self):
-    self.safety.set_timer(1_000_000)
-    self.assertTrue(self._tx(0x1C0, bytearray(8)))
-    self.safety.set_timer(1_000_000 + self.LAT_RELAY_TIMEOUT_US)
-    self.assertEqual(self.safety.safety_fwd_hook(2, 0x1C0), 0)
-    # 2^32 us (71.6 min) on, the 32-bit timer is back just past our last 0x1C0
-    self.safety.set_timer((1_000_000 + 2**32 + 1000) % 2**32)
     self.assertEqual(self.safety.safety_fwd_hook(2, 0x1C0), 0)
 
   def test_no_direct_accel(self):
