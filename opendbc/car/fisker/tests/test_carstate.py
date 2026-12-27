@@ -114,6 +114,43 @@ class TestCarstate(unittest.TestCase):
     assert all(s == (False, True) for s in seen[:240])
     assert seen[-1] == (False, False)
 
+  def _drive(self, CS, parsers, packer, esp_kph, dash, set_speed=130, mph=False, frames=300):
+    msgs = [
+      packer.make_can_msg("ESP_0x318", CANBUS.pt, {"ESP_VehSpd": esp_kph}),
+      packer.make_can_msg("ICC_0x531", CANBUS.pt, {"ICC_DispVehSpd": dash, "ICC_DispVehSpdUnit": int(mph)}),
+      packer.make_can_msg("ADAS_0x313", CANBUS.cam, {"ADAS_Sts_ACC_ICC": 3}),
+      packer.make_can_msg("ADAS_0x31C", CANBUS.cam, {"ADAS_AccTrgSpdDisp": set_speed}),
+    ]
+    ret = None
+    for _ in range(frames):
+      for cp in parsers.values():
+        cp.update([(0, msgs)])
+      ret, _ = CS.update(parsers)
+    return ret
+
+  def test_cruise_speed_scaled_to_esp(self):
+    # dash 130 at 123.6 by ESP: the set speed shown stays 130, the speed Autospeed caps at (against vEgo) is 123.6
+    CS, parsers, packer = make_carstate()
+    ret = self._drive(CS, parsers, packer, 123.6, 130)
+    assert math.isclose(ret.cruiseState.speedCluster, 130 * CV.KPH_TO_MS, rel_tol=1e-6)
+    assert math.isclose(ret.cruiseState.speed * CV.MS_TO_KPH, 123.6, abs_tol=0.2)
+
+  def test_cruise_speed_scaled_in_mph(self):
+    CS, parsers, packer = make_carstate()
+    ret = self._drive(CS, parsers, packer, 66.6, 44, set_speed=44, mph=True)   # route 00000028
+    assert math.isclose(ret.cruiseState.speedCluster, 44 * CV.MPH_TO_MS, rel_tol=1e-6)
+    assert math.isclose(ret.cruiseState.speed * CV.MS_TO_KPH, 66.6, abs_tol=0.3)
+
+  def test_cruise_speed_ratio_unmeasured_when_slow(self):
+    CS, parsers, packer = make_carstate()
+    ret = self._drive(CS, parsers, packer, 20.0, 21)
+    assert math.isclose(ret.cruiseState.speed, ret.cruiseState.speedCluster, rel_tol=1e-6)
+
+  def test_cruise_speed_ratio_limited(self):
+    CS, parsers, packer = make_carstate()
+    ret = self._drive(CS, parsers, packer, 80.0, 130)   # nonsense pairing: held at the 0.85 floor
+    assert math.isclose(ret.cruiseState.speed / ret.cruiseState.speedCluster, 0.85, rel_tol=1e-3)
+
   @parameterized("acc_state", ACC_STATES)
   def test_cruise_state_from_adas_acc(self, acc_state):
     ret = run_carstate(acc_state, 100, mph=False)

@@ -82,6 +82,21 @@ def get_new_frames(cp: CANParser, msg: str) -> list[dict[str, float]]:
 # low: on route 0000008a East at 6.6, 5.7 and 4.7 km/h, slowing with steering on, did nothing at all.
 EAST_SLOW_MAX_SPEED = 8.0 * CV.KPH_TO_MS
 
+# The dash speed (ICC_DispVehSpd) reads above ESP_VehSpd, the speed vEgo comes from: about 6% on route 00000028
+# (44 mph on the dash at 41.4 by ESP), more on smaller tyres. The car's ACC holds the dash number at its set speed,
+# so cruiseState.speed (what Autospeed caps at, against vEgo) is the set speed times ESP/dash, measured while
+# driving steadily; speedCluster stays the dash number. 1.0 until the first measurement.
+DASH_RATIO_MIN_SPEED = 30.0 * CV.KPH_TO_MS
+DASH_RATIO_MAX_ACCEL = 0.5   # m/s^2: the 10 Hz dash number lags while speeding up or slowing
+DASH_RATIO_ALPHA = 0.01      # ~1 s at 100 Hz
+DASH_RATIO_LIMITS = (0.85, 1.02)
+
+
+def _dash_ratio_sample(v_esp: float, v_dash: float, a_ego: float) -> float | None:
+  if v_dash < DASH_RATIO_MIN_SPEED or abs(a_ego) > DASH_RATIO_MAX_ACCEL:
+    return None
+  return min(max(v_esp / v_dash, DASH_RATIO_LIMITS[0]), DASH_RATIO_LIMITS[1])
+
 
 def _is_pressed(sig: str, cur: int) -> bool:
   if sig == "MFS_RiBtnSouth":
@@ -343,6 +358,8 @@ class CarState(CarStateBase):
     self.mads_enabled = False         # set by carcontroller from CC_SP.mads.enabled (one update behind)
     self._params = None               # lazily constructed on first write
     self._prev_cc_state = 0           # tracks ADAS_Sts_ACC_ICC for cruise→Off reset edge
+    self.dash_ratio = 1.0             # ESP_VehSpd / ICC_DispVehSpd, see DASH_RATIO_MIN_SPEED
+    self._dash_ratio_seen = False
     self._acc_failure_frames = 0      # consecutive updates with ACC in a Failure state (9/10)
     self._acc_ready_seen = False      # ACC has reached Standby (or beyond) since openpilot started
     self._acc_startup_frames = 0      # updates in a forward gear with ACC failing before it was ever ready
@@ -407,6 +424,12 @@ class CarState(CarStateBase):
             self.accel_sensor > TAKEOVER_MIN_ACCEL and abs(ret.steeringAngleDeg) < TAKEOVER_MAX_STEER_ANGLE and
             not ret.cruiseState.enabled and self.eps_lat_sts != 2 and facm_sts not in FACM_ACTIVE_STATES)
 
+  def update_dash_ratio(self, ret: structs.CarState) -> None:
+    sample = _dash_ratio_sample(ret.vEgoRaw, ret.vEgoCluster, ret.aEgo)
+    if sample is not None:
+      self.dash_ratio = sample if not self._dash_ratio_seen else self.dash_ratio + DASH_RATIO_ALPHA * (sample - self.dash_ratio)
+      self._dash_ratio_seen = True
+
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     cp_pt = can_parsers[Bus.pt]
     cp_cam = can_parsers[Bus.cam]
@@ -431,6 +454,7 @@ class CarState(CarStateBase):
     icc = cp_pt.vl["ICC_0x531"]
     icc_to_ms = CV.MPH_TO_MS if icc["ICC_DispVehSpdUnit"] == 1 else CV.KPH_TO_MS
     ret.vEgoCluster = icc["ICC_DispVehSpd"] * icc_to_ms
+    self.update_dash_ratio(ret)
     ret.standstill = ret.vEgoRaw < 0.01
 
     # ---- IMU ----
@@ -704,8 +728,8 @@ class CarState(CarStateBase):
     # control still active (ADAS_LgtCtrl_Sts 3): on route 0000008e the ADAS went 3 -> 5 -> 11 within 40 ms of
     # stopping, on route 00000096 3 -> 5, then 6 after another 25 s
     ret.cruiseState.standstill = cc_state in (5, 6, 11) and not (self.autospeed and self.autospeed_on)
-    ret.cruiseState.speed = vcu_cc_speed if use_vcu else cc_speed
-    ret.cruiseState.speedCluster = ret.cruiseState.speed
+    ret.cruiseState.speedCluster = vcu_cc_speed if use_vcu else cc_speed
+    ret.cruiseState.speed = ret.cruiseState.speedCluster * self.dash_ratio
     self.acc_state = cc_state
     self.steady_frames = self.steady_frames + 1 if self.driving_steadily(ret, int(adas313["ADAS_FACM_Sts"])) else 0
     if self.autospeed:
