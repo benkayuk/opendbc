@@ -408,6 +408,7 @@ class TestFiskerHooks(unittest.TestCase):
     self.assertEqual(self._east(False), 0)
 
   def test_east_not_mads_button_when_moving(self):
+    # moving with ACC not engaged, East engages ACC (and steering with it); it isn't the steering toggle
     self._speed(20)
     self.assertEqual(self._east(True), 0)
     self._speed(0)

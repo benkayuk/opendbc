@@ -414,13 +414,40 @@ class TestFiskerSteering(FiskerTest):
     self._rx(0x1C2, 0, self._angle(ANGLE_ZERO + 640))
     self.assertEqual(self.safety.safety_a.state.desired_angle_last, 640)
 
-  def test_slow_east_with_acc_engaged_is_not_the_mads_button(self):
-    self._speed(5)
-    for state, button in ((2, 1), (3, 0)):
-      self._acc(state)
-      self._rx(0x514, 0, bytes(8))
-      self._rx(0x514, 0, [0, 0, 0, 0, 0x10, 0, 0, 0])
-      self.assertEqual(self.safety.get_mads_button_press(), button)
+  def test_east_is_the_mads_button_slow_or_with_acc_engaged(self):
+    # carstate: East is the steering toggle with ACC engaged (any speed), or slow with it not engaged
+    for kph, state, button in ((5, 2, 1), (5, 3, 1), (100, 2, 0), (100, 3, 1), (100, 5, 1), (100, 11, 1), (100, 8, 0)):
+      with self.subTest(kph=kph, state=state):
+        self._init()
+        self._speed(kph)
+        self._acc(state)
+        self._rx(0x514, 0, bytes(8))
+        self._rx(0x514, 0, [0, 0, 0, 0, 0x10, 0, 0, 0])
+        self.assertEqual(self.safety.get_mads_button_press(), button)
+
+  def test_east_with_acc_only_keeps_steering_through_a_brake(self):
+    # route 815d9395129ca5d1/0000007d (Dec 24): North engaged ACC only, East added steering 22 s later at
+    # 60 mph, a brake cancelled ACC and steering must stay allowed (steering on brake: Remain Active)
+    self.safety.set_mads_params(True, False, False)
+    self.safety.set_heartbeat_engaged_mads(False)   # sunnypilot's steering is off while ACC-only
+    self._speed(97)
+    self._acc(2)
+    self._acc(3)
+    self.assertTrue(self.safety.get_controls_allowed())
+    for _ in range(4):
+      self.safety.mads_heartbeat_check()
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+    self._rx(0x514, 0, [0, 0, 0, 0, 0x10, 0, 0, 0])   # East
+    self._rx(0x514, 0, bytes(8))
+    self.safety.set_heartbeat_engaged_mads(True)
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+    self._speed(97, brake=True)
+    self._acc(7)                                       # Deactivation_brake
+    self._acc(2)
+    for _ in range(4):
+      self.safety.mads_heartbeat_check()
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
 
 
 class TestFiskerAccFaultLimits(FiskerTest):

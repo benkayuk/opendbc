@@ -53,7 +53,7 @@ typedef struct {
   bool east_prev;
   bool east_as_cancel;
   bool east_rx_prev;
-  bool east_rx_slow;  // the current East press started stopped or crawling with ACC not engaged
+  bool east_rx_toggle;  // the current East press is sunnypilot's steering toggle (ACC engaged, or stopped/crawling)
   uint8_t south_held;  // Pressed frames of the current press, while short
   bool south_long;  // the current press has turned long (or invalid)
   uint8_t south_replay;  // Pressed frames left to hand on after a short press
@@ -936,23 +936,29 @@ static void fisker_rx_hook(const CANPacket_t *msg) {
     // uses the same long-press-only predicate for the ButtonType.lkas edge, keeping the
     // two sides in lockstep.
     //
-    // East pressed stopped or crawling with ACC not engaged is sunnypilot's steering toggle too
-    // (carstate EAST_SLOW_MAX_SPEED, 8 km/h: the ADAS won't engage ACC that slowly). Without it
-    // here, sunnypilot turned steering on and the panda didn't, and 2 s later sunnypilot showed
-    // "Controls Mismatch: Lateral" (route 0000008d, Dec 21). The limit here is a little higher
-    // than carstate's, so a press near it can't turn steering on in sunnypilot alone.
+    // East is sunnypilot's steering toggle too, mirroring carstate (decided once, at the press's start):
+    //  * with ACC engaged, at any speed: ACC-only (engaged with North) adds steering. Without it here,
+    //    the panda's lateral latch had already been cleared by the heartbeat while steering was off,
+    //    so steering rode on controls_allowed alone; a brake then cancelled ACC, the panda stopped
+    //    steering while sunnypilot (steering on brake: Remain Active) kept it, and 2 s later sunnypilot
+    //    showed "Controls Mismatch: Lateral" (route 815d9395129ca5d1/0000007d, Dec 24, twice at 60 mph).
+    //    A press that turns steering off instead only re-requests a latch that is already set; the
+    //    heartbeat clears it once sunnypilot's steering is off
+    //  * stopped or crawling with ACC not engaged (carstate EAST_SLOW_MAX_SPEED, 8 km/h: the ADAS
+    //    won't engage ACC that slowly; route 0000008d, Dec 21). The limit here is a little higher
+    //    than carstate's, so a press near it can't turn steering on in sunnypilot alone.
     if (msg->addr == 0x514U) {
       int rbs = msg->data[4] & 0x03U;
       bool east = ((msg->data[4] >> 4) & 0x03U) != 0U;   // MFS_RiBtnEast 37|2
       if (east && !FK.east_rx_prev) {
-        FK.east_rx_slow = !safety.cruise_engaged_prev &&
-                          (safety.vehicle_speed.max < ROUND(FISKER_EAST_SLOW_MAX_SPEED * VEHICLE_SPEED_FACTOR));
+        FK.east_rx_toggle = safety.cruise_engaged_prev ||
+                            (safety.vehicle_speed.max < ROUND(FISKER_EAST_SLOW_MAX_SPEED * VEHICLE_SPEED_FACTOR));
       } else if (!east) {
-        FK.east_rx_slow = false;
+        FK.east_rx_toggle = false;
       } else {
       }
       FK.east_rx_prev = east;
-      safety.mads_button_press = ((rbs == 2) || FK.east_rx_slow) ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
+      safety.mads_button_press = ((rbs == 2) || FK.east_rx_toggle) ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
     }
   }
 
@@ -1219,7 +1225,7 @@ static safety_config fisker_init(uint16_t param) {
   FK.east_prev = false;
   FK.east_as_cancel = false;
   FK.east_rx_prev = false;
-  FK.east_rx_slow = false;
+  FK.east_rx_toggle = false;
   FK.south_held = 0U;
   FK.south_long = false;
   FK.south_replay = 0U;
