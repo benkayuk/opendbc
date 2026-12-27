@@ -291,6 +291,19 @@ class TestCarstate(unittest.TestCase):
     assert events == [(btype, True), (btype, False)]
     assert CS._mads_arm_from_east
 
+  @parameterized("basic_cruise,armed", [(False, False), (True, True)])
+  def test_north_arms_steering_with_basic_cruise(self, basic_cruise, armed):
+    # with ACC coded North is ACC only (East brings steering); without, North is the only way to the car's
+    # cruise (the car ignores East), so it brings steering along
+    CS, parsers, packer = make_carstate(vcu_basic_cruise=basic_cruise)
+    CS._set_mads_arm(False)
+    for v in (0, 1, 0):
+      msg = packer.make_can_msg("MFS_0x514", CANBUS.pt, {"MFS_RiBtnNorth": v})
+      for cp in parsers.values():
+        cp.update([(0, [msg])])
+      CS.update(parsers)
+    assert CS._mads_arm_from_east == armed
+
   @parameterized("mads_enabled,armed", [
     (False, False),   # steering off: a roller resume is ACC only, so a leftover East arm is dropped
     (True, True),     # steering on: left as it is

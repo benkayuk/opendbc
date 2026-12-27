@@ -784,6 +784,12 @@ class CarState(CarStateBase):
             self._set_mads_arm(not self.mads_enabled)
         elif sig == "MFS_RiBtnEast" and not self._mads_arm_from_east:
           self._set_mads_arm(True)
+        elif sig == "MFS_RiBtnNorth" and self.vcu_basic_cruise:
+          # without ACC coded, North (then the roller) is the only way to the car's cruise, and the car ignores
+          # East: so North brings steering along, as East does on cars with ACC. Pressed while engaged it
+          # cancels cruise and steering stays, as before
+          if not ret.cruiseState.enabled and not self._mads_arm_from_east:
+            self._set_mads_arm(True)
         elif sig == "MFS_RiBtnNorth" and self._mads_arm_from_east:
           self._set_mads_arm(False)
       elif not pressed_now and pressed_prev:
