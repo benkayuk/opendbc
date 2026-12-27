@@ -467,7 +467,7 @@ class TestFiskerButtons(FiskerTest):
 
   def _setup_drive(self, kph):
     self._init()
-    self._fwd(0x531, 0, bytes(8))   # dash in km/h
+    self._fwd(0x531, 0, [0, 0, 0, 0, 0, round(kph), 0, 0])   # dash in km/h, showing kph
     self._speed(kph)
     self._acc(2)
 

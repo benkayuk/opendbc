@@ -5,7 +5,7 @@ North/East engage ACC at the current speed; the right roller press resumes or ca
 Engaging ACC brings back the last set speed. When North or East is pressed with ACC not engaged, moving at
 12 km/h or more and off the brake, the press reaches the ADAS as it is, and once ACC is engaged and the button
 is let go the panda adds roller clicks until the set speed (ADAS_AccTrgSpdDisp, 0x31C) matches the car's speed
-at the press, in the dash unit (ICC_DispVehSpdUnit). The car itself does nothing with the roller press, so one
+the dash showed at the press (ICC_DispVehSpd, in ICC_DispVehSpdUnit), not ESP_VehSpd. The car itself does nothing with the roller press, so one
 with ACC not engaged reaches the ADAS as North, which engages at the last set speed; one with ACC engaged reaches
 the ADAS as North too (cancel).
 """
@@ -43,12 +43,18 @@ class TestFiskerRollResume(unittest.TestCase):
     self._unit(mph=False)
     self._speed(50)
 
-  def _unit(self, mph):
+  def _unit(self, mph, dash=0):
+    self.mph = mph
     d = bytearray(8)
+    d[5] = dash
     d[6] = 1 if mph else 0
     self.assertTrue(self.safety.safety_fwd_modify_hook(libsafety_py.make_CANPacket(0x531, 0, bytes(d))))
 
-  def _speed(self, kph, brake=False):
+  def _speed(self, kph, brake=False, dash=None):
+    """ESP_VehSpd at kph; the dash shows dash, or kph in the dash unit (rounded) if not given"""
+    if dash is None:
+      dash = round(kph / 1.609344) if self.mph else round(kph)
+    self._unit(self.mph, dash)
     d = bytearray(8)
     raw = int(kph * 10)
     d[5], d[6] = raw >> 8, raw & 0xFF
@@ -136,6 +142,17 @@ class TestFiskerRollResume(unittest.TestCase):
     self._run(100)
     self.assertEqual(self.set, 62)
 
+  def test_rolls_to_dash_speed_not_esp(self):
+    # the dash reads ~5% above ESP_VehSpd: 130 on the dash at 123.6 by ESP must set 130, not 124
+    self._speed(123.6, dash=130)
+    self._run(400)
+    self.assertEqual(self.set, 130)
+
+  def test_nothing_until_dash_speed_seen(self):
+    self._speed(50, dash=0)
+    outs = self._run(30)
+    self.assertFalse(any(o["up"] or o["dn"] for o in outs))
+
   def test_rolls_down_when_engaged_above(self):
     self._speed(20)
     self._run(40)
@@ -144,7 +161,10 @@ class TestFiskerRollResume(unittest.TestCase):
   def test_nothing_until_dash_unit_known(self):
     self.safety.set_safety_hooks(CarParams.SafetyModel.fisker, 0)
     self.safety.init_tests()
-    self._speed(50)
+    d = bytearray(8)
+    d[5], d[6] = 1, 0xF4   # ESP_VehSpd 50 km/h, but no 0x531 yet
+    for _ in range(6):
+      self.safety.safety_rx_hook(libsafety_py.make_CANPacket(0x318, 0, bytes(d)))
     outs = self._run(30)
     self.assertFalse(any(o["up"] or o["dn"] for o in outs))
 

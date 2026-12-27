@@ -76,6 +76,7 @@ typedef struct {
   uint8_t meta_side;
   uint16_t meta_country;  // ISO 3166-1 numeric; 0 = pass through
   uint8_t dash_unit;  // ICC_DispVehSpdUnit 0=KMH 1=MPH, until seen unknown
+  uint8_t dash_speed;  // ICC_DispVehSpd, the speed the dash shows, in dash_unit
 } FiskerState;
 
 static FiskerState *fisker_state(void) {
@@ -685,7 +686,7 @@ static bool fisker_hold_south(CANPacket_t *to_send) {
 // East engages ACC (pressed with ACC not engaged, at FISKER_RESUME_MIN_SPEED or more, off the brake),
 // the press reaches the ADAS as it is, and once ACC is engaged and the button is let go the panda
 // adds roller clicks (one roller step is one unit of the set speed, ~0.1 s to take; route 0000008a)
-// until the set speed matches the car's speed at the press, rounded to the dash unit. Braking, ACC
+// until the set speed matches the speed the dash showed at the press. Braking, ACC
 // dropping or any other right-side button ends it at once, and it gives up if ACC hasn't engaged
 // FISKER_RESUME_ENGAGE_FRAMES after the button is let go. The car does nothing with the roller press
 // itself (17 presses in standby on routes 0000008b/8c, 17 Dec 2026), so one that starts with ACC not
@@ -712,15 +713,11 @@ static void fisker_track_set_speed(const CANPacket_t *to_send) {
   FK.set_speed = to_send->data[2];     // ADAS_AccTrgSpdDisp 23|8, in the dash unit
 }
 
-// the car's speed now, in the dash unit (ICC_DispVehSpdUnit), rounded; 0 until the unit is known
+// the speed the dash shows now (ICC_DispVehSpd), in its unit; 0 until 0x531 has been seen. Not ESP_VehSpd: the dash
+// reads ~6% above it (route 00000028: 44 mph on the dash at 41.4 by ESP), and the car's ACC holds the dash number,
+// so rolling to ESP_VehSpd set 125 when the dash showed 130
 static uint8_t fisker_speed_in_dash_unit(void) {
-  uint8_t ret = 0U;
-  if (FK.dash_unit != FISKER_UNIT_UNKNOWN) {
-    float kph = ((float)safety.vehicle_speed.values[0] / VEHICLE_SPEED_FACTOR) * 3.6f;
-    float v = (FK.dash_unit == 1U) ? (kph / 1.609344f) : kph;
-    ret = (uint8_t)safety_min_int(ROUND(v), 254);
-  }
-  return ret;
+  return (uint8_t)safety_min_int(FK.dash_speed, 254);
 }
 
 static void fisker_resume_start_round(void) {
@@ -1119,9 +1116,11 @@ static bool fisker_fwd_modify(CANPacket_t *to_send) {
   if ((to_send->addr == 0x31AU) && (to_send->bus == 2U)) {
     fisker_filter_lka_telltale(to_send);
   }
-  // ICC_0x531 (bus 0 -> ADAS): the dash unit, for the 0x362 fix-up. ICC_DispVehSpdUnit 48|1.
+  // ICC_0x531 (bus 0 -> ADAS): the dash unit, for the 0x362 fix-up, and the dash speed for North/East.
+  // ICC_DispVehSpdUnit 48|1, ICC_DispVehSpd 47|8.
   if ((to_send->addr == 0x531U) && (to_send->bus == 0U)) {
     FK.dash_unit = to_send->data[6] & 0x01U;
+    FK.dash_speed = to_send->data[5];
   }
   if ((to_send->addr == 0x362U) && (to_send->bus == 0U)) {
     fisker_fixup_adasis_meta(to_send);
@@ -1202,6 +1201,7 @@ static safety_config fisker_init(uint16_t param) {
   FK.meta_side = (uint8_t)((safety_setup.current_safety_param_sp >> 3) & 0x03U);
   FK.meta_country = (uint16_t)((safety_setup.current_safety_param_sp >> 5) & 0x3FFU);
   FK.dash_unit = FISKER_UNIT_UNKNOWN;
+  FK.dash_speed = 0U;
   FK.adas_cc_state = 0;
   FK.gear_forward = true;
   FK.acc_failing = false;
