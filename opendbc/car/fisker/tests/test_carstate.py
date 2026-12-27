@@ -185,6 +185,12 @@ class TestCarstate(unittest.TestCase):
     ret = run_carstate(0, 255, mph=True, vcu_state=vcu_state, vcu_set_speed=55)
     assert not ret.cruiseState.enabled and not ret.cruiseState.available and not ret.accFaulted
 
+  @parameterized("basic_cruise", [False, True])
+  def test_no_autospeed_with_basic_cruise(self, basic_cruise):
+    # without ACC coded the ADAS's ACC never leaves Off, so the Autospeed switch is ignored rather than shown as on
+    CS, _, _ = make_carstate(vcu_basic_cruise=basic_cruise, autospeed=True)
+    assert CS.autospeed == (not basic_cruise)
+
   @parameterized("value,on", [("0", False), ("1", True), (None, False)])
   def test_basic_cruise_toggle_sets_the_flags(self, value, on):
     # FiskerBasicCruise -> the carstate flag and panda's FISKER_PARAM_SP_VCU_BASIC_CRUISE, together

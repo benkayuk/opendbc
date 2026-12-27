@@ -306,7 +306,7 @@ class CarController(CarControllerBase):
     self._remote_active = False      # the phone's angle is the one commanded this tick
 
     # FiskerAutospeed: sunnypilot's acceleration in place of the car's own ACC request (autospeed.py)
-    self.autospeed_enabled = bool(CP_SP.flags & FiskerFlagsSP.AUTOSPEED)
+    self.autospeed_enabled = bool(CP_SP.flags & FiskerFlagsSP.AUTOSPEED) and not (CP_SP.flags & FiskerFlagsSP.VCU_BASIC_CRUISE)
     self.autospeed = Autospeed()
 
   def _maybe_verify_key(self, CS) -> None:

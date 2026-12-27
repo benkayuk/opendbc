@@ -246,8 +246,9 @@ class CarState(CarStateBase):
     # FiskerBasicCruise: the VCU's basic cruise also counts (cars without ACC coded)
     self.vcu_basic_cruise = bool(CP_SP.flags & FiskerFlagsSP.VCU_BASIC_CRUISE)
     # FiskerAutospeed: the Hydra's 0x121 and 0x118 are parsed for autospeed.py, which the carcontroller runs and
-    # reports here
-    self.autospeed = bool(CP_SP.flags & FiskerFlagsSP.AUTOSPEED)
+    # reports here. Not with basic cruise: without ACC coded the ADAS's ACC never leaves Off, so Autospeed could
+    # never act, and the switch would only make the screens say it's on
+    self.autospeed = bool(CP_SP.flags & FiskerFlagsSP.AUTOSPEED) and not self.vcu_basic_cruise
     self.autospeed_on = False      # FiskerAutospeed, set live by card (10 Hz): off, the car's own ACC drives
     self.hydra_121 = Secoc121Counter()
     self.hydra_emergency = False   # an AEB, pre-fill, brake-jerk or brake-assist request on 0x118 in the last second
