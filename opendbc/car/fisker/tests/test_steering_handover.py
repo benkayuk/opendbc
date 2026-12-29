@@ -329,8 +329,9 @@ class TestSteeringHandover(unittest.TestCase):
       assert not intervening(6.0)
     assert intervening(6.0, detd=1)
 
-  def _takeover_feed(self):
-    """Feeds 0x1C4 driver torque at 100 Hz, and the hands-on sensor (0x387) at 5 Hz when hod is given."""
+  def _takeover_feed(self, out=None):
+    """Feeds 0x1C4 driver torque at 100 Hz, and the hands-on sensor (0x387) at 5 Hz when hod is given. Each
+    update's CarState goes in out['ret'] when out is given."""
     cp, sp, cs = _make_car()
     parsers = cs.get_can_parsers(cp, sp)
     packer = CANPacker(DBC[CAR.FISKER_OCEAN][Bus.pt])
@@ -353,7 +354,9 @@ class TestSteeringHandover(unittest.TestCase):
         clock['hod_ns'] = clock['ns']
       for parser in parsers.values():
         parser.update([(clock['ns'], frames)])
-      intervening.ret, _ = cs.update(parsers)
+      ret, _ = cs.update(parsers)
+      if out is not None:
+        out['ret'] = ret
       return cs.driver_intervening
     return cs, intervening
 
@@ -503,26 +506,21 @@ class TestSteeringHandover(unittest.TestCase):
     assert intervening(OVERRIDE_HANDS_ON_TORQUE + 0.1, hod=1)
 
   def _lane_change_feed(self, kph, blinker, hod=1):
-    cs, intervening = self._takeover_feed()
+    out: dict = {}
+    cs, intervening = self._takeover_feed(out)
     for _ in range(100):
       intervening(0.0, hod=hod, kph=kph, blinker=blinker)
-
-    def nudge(nm):
-      result = intervening(nm, hod=hod, kph=kph, blinker=blinker)
-      nudge.ret = intervening.ret
-      return result
-    nudge.ret = intervening.ret
-    return cs, nudge
+    return cs, lambda nm: intervening(nm, hod=hod, kph=kph, blinker=blinker), out
 
   @parameterized('blinker, push', [('L', 1.0), ('R', -1.0)])
   def test_lane_change_nudge_takes_more_to_take_over(self, blinker, push):
     # Turn signal on at motorway speed, pushing the way it points: the lane-change nudge doesn't hand the wheel
     # over until LANE_CHANGE_TAKEOVER_TORQUE, but still counts as steeringPressed for the lane change.
-    cs, nudge = self._lane_change_feed(110, blinker)
-    assert cs.hands_on_wheel and nudge.ret.vEgo > LANE_CHANGE_TAKEOVER_MIN_SPEED
+    cs, nudge, out = self._lane_change_feed(110, blinker)
+    assert cs.hands_on_wheel and out['ret'].vEgo > LANE_CHANGE_TAKEOVER_MIN_SPEED
     for _ in range(100):
       assert not nudge(push * (LANE_CHANGE_TAKEOVER_TORQUE - 0.2))
-    assert nudge.ret.steeringPressed
+    assert out['ret'].steeringPressed
     for _ in range(OVERRIDE_HANDS_ON_TRIP_FRAMES - 1):
       assert not nudge(push * (LANE_CHANGE_TAKEOVER_TORQUE + 0.1))
     assert nudge(push * (LANE_CHANGE_TAKEOVER_TORQUE + 0.1))
@@ -535,14 +533,14 @@ class TestSteeringHandover(unittest.TestCase):
     (110, 'LR', 1.0),   # hazards
   ])
   def test_normal_takeover_outside_lane_change_nudge(self, kph, blinker, push):
-    cs, nudge = self._lane_change_feed(kph, blinker)
+    _, nudge, _ = self._lane_change_feed(kph, blinker)
     for _ in range(OVERRIDE_HANDS_ON_TRIP_FRAMES - 1):
       assert not nudge(push * (OVERRIDE_HANDS_ON_TORQUE + 0.1))
     assert nudge(push * (OVERRIDE_HANDS_ON_TORQUE + 0.1))
 
   def test_lane_change_nudge_keeps_higher_slider(self):
     # A takeover slider set above LANE_CHANGE_TAKEOVER_TORQUE isn't lowered by it.
-    cs, nudge = self._lane_change_feed(110, 'L', hod=None)
+    cs, nudge, _ = self._lane_change_feed(110, 'L', hod=None)
     cs.override_torque = LANE_CHANGE_TAKEOVER_TORQUE + 1.0
     for _ in range(50):
       assert not nudge(LANE_CHANGE_TAKEOVER_TORQUE + 0.5)
