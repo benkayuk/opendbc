@@ -32,6 +32,12 @@ def _frame(full, angle_raw=ANGLE_ZERO, rflag=0, tag=0, alive=0):
   return d
 
 
+def _wheel_speed(safety, n=1):
+  """ESP_0x115 frames (100 Hz on the car): each one shuts the windows that have run out (fisker_close_windows)."""
+  for _ in range(n):
+    safety.safety_rx_hook(libsafety_py.make_CANPacket(0x115, 0, bytes(8)))
+
+
 class TestFiskerSecOCCandidate(unittest.TestCase):
   def setUp(self):
     self.safety = libsafety_py.libsafety
@@ -135,6 +141,44 @@ class TestFiskerSecOCCandidate(unittest.TestCase):
     emit, pkt = self._oem(12, tag=0xAA)
     self.assertTrue(emit)
     self.assertEqual(pkt.data[5], 0xAA, "disarmed must forward OEM's own 0x1D0 unchanged (seamless disengage)")
+
+  def test_timer_wrap_does_not_revive_candidates(self):
+    self._cand(12, tag=12)
+    self.safety.set_timer(1_000_000 + 4 * ARM_US)
+    emit, pkt = self._oem(12, tag=0xAA)
+    self.assertEqual((emit, pkt.data[5]), (True, 0xAA))
+    _wheel_speed(self.safety, 64)   # every wire counter's stale candidates emptied
+    # 2^32 us (71.6 min) on, the 32-bit timer is back just past the candidate
+    self.safety.set_timer((1_000_000 + 2**32 + 1000) % 2**32)
+    emit, pkt = self._oem(12, tag=0xAA)
+    self.assertTrue(emit)
+    self.assertEqual(pkt.data[5], 0xAA, "a candidate from before the wrap must stay gone")
+
+  def test_wheel_speed_frames_sweep_counters_in_order(self):
+    # one wire counter per wheel-speed frame from 0 up: two frames after init empty counters 0 and 1
+    t0 = 1_000_000
+    self._cand(1, tag=0x55)
+    self.safety.set_timer(t0 + 4 * ARM_US)
+    _wheel_speed(self.safety, 2)
+    # 2^32 us (71.6 min) on, armed again by a candidate on another counter
+    self.safety.set_timer((t0 + 2**32 + 1000) % 2**32)
+    self._cand(5, tag=5)
+    emit, _ = self._oem(1, tag=0xAA)
+    self.assertFalse(emit, "counter 1's candidate was emptied by the second sweep")
+
+  def test_stale_variant_not_revived_while_armed_across_timer_wrap(self):
+    # openpilot steers for the timer's whole 71.6 min wrap, never re-sending one variant of counter 1
+    t0 = 1_000_000
+    self._cand(1, tag=1)                          # refreshed below, so the second variant sits behind it
+    self._cand(1, rflag=2, alive=5, tag=0x55)
+    frames = [_frame(full, tag=full) for full in range(64)]
+    for i, t in enumerate(range(t0 + 50_000, t0 + 2**32, 50_000)):
+      self.safety.set_timer(t % 2**32)
+      self.safety.safety_tx_hook(libsafety_py.make_CANPacket(0x5D0, 1, bytes(frames[i % 64])))
+      _wheel_speed(self.safety)
+    self.safety.set_timer((t0 + 2**32 + 1000) % 2**32)
+    emit, _ = self._oem(1, rflag=2, alive=5, tag=0xAA)
+    self.assertFalse(emit, "the variant from 71.6 min ago must not look fresh again")
 
   def test_bad_angle_candidate_dropped(self):
     self._cand(12, angle_raw=ANGLE_ZERO + 5000, tag=12)  # over the rate limit

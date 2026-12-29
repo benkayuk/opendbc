@@ -250,6 +250,23 @@ class TestFiskerAutospeed(unittest.TestCase):
     self.safety.set_timer(self.t + 70_000)
     self.assertFalse(self._hydra(0.5)[2])
 
+  def test_timer_wrap_does_not_revive_a_candidate(self):
+    self._step(0.5, None)
+    t_cand, ctr = self.t, self.ctr
+    self.assertTrue(self._step(0.5, 0.45)[2])
+    self._cand(0.45)
+    for _ in range(64):   # wheel speeds sweep every wire counter: fresh candidates stay
+      self.safety.safety_rx_hook(libsafety_py.make_CANPacket(0x115, 0, bytes(8)))
+    self.assertTrue(self._hydra(0.45)[2])
+    for _ in range(10):   # our candidates stop, the Hydra's frames go on
+      self._step(0.45, None)
+    for _ in range(64):   # wheel speeds: every wire counter's stale candidates emptied
+      self.safety.safety_rx_hook(libsafety_py.make_CANPacket(0x115, 0, bytes(8)))
+    # 2^32 us (71.6 min) on, the 32-bit timer is back just past our candidate, with the Hydra on its counter again
+    self.ctr = ctr
+    self.safety.set_timer((t_cand + 2**32 + 1000) % 2**32)
+    self.assertFalse(self._hydra(0.45)[2])
+
   def test_steering_substitution_unaffected(self):
     # an 0x121 candidate doesn't arm the 0x1D0 substitution
     self._cand(0.45)

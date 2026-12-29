@@ -58,6 +58,13 @@ typedef struct {
   bool south_long;  // the current press has turned long (or invalid)
   uint8_t south_replay;  // Pressed frames left to hand on after a short press
   bool go_tap_seen;
+  // windows opened by an event, shut once run out (fisker_close_windows)
+  bool icc_settings_active;
+  bool lat_tx_active;
+  bool cand_armed;
+  bool acc_fail_long;
+  bool bsd_fail_long;
+  uint8_t sweep_row;  // the wire counter whose stale candidates fisker_close_windows empties next
   uint32_t go_tap_start;  // start of the last throttle tap shown to the ADAS (Autospeed moving off)
   uint8_t set_speed;  // ADAS_AccTrgSpdDisp (0x31C), 255 = none
   uint8_t resume_target;  // the set speed to roll to: the speed at the press, in the dash unit
@@ -112,8 +119,25 @@ static FiskerState *fisker_state(void) {
 // 500 ms = 2.5 missed 200 ms cycles.
 #define FISKER_ICC_RELAY_TIMEOUT_US 500000U
 
+// The relay, candidate, hide and Autospeed windows: an event opens one, and it's open while its flag is set and its
+// last event is under timeout_us old. Judged by the timestamp alone, the 32-bit microsecond timer, which wraps every
+// 71.6 min, would reopen it for timeout_us at every wrap (blocking the OEM's 0x1C0/0x1D0 or 0x52A, reviving stale
+// candidates, or hiding a real fault), so fisker_close_windows shuts the flag of every window that has run out. It
+// runs on each wheel-speed frame (0x115, 100 Hz) rather than in every hook: checking every window at the top of each
+// hook made the panda about twice as slow per candidate (6a8a726d, undone in 63e71ca4). Both safety copies run it at
+// the same safety_ts. (After Iguins' dbc136be.)
+static void fisker_window_close(bool *open, uint32_t last, uint32_t timeout_us) {
+  if (*open && (safety_get_ts_elapsed(safety_ts, last) >= timeout_us)) {
+    *open = false;
+  }
+}
+
+static bool fisker_window_open(bool open, uint32_t last, uint32_t timeout_us) {
+  return open && (safety_get_ts_elapsed(safety_ts, last) < timeout_us);
+}
+
 static bool fisker_icc_relay_active(void) {
-  return safety_get_ts_elapsed(safety_ts, FK.icc_settings_tx_last) < FISKER_ICC_RELAY_TIMEOUT_US;
+  return fisker_window_open(FK.icc_settings_active, FK.icc_settings_tx_last, FISKER_ICC_RELAY_TIMEOUT_US);
 }
 
 // ICC_0x35B (SVS view requests + BSD/DOW/APA/park-assist settings, ~5 Hz): openpilot re-sends
@@ -125,7 +149,7 @@ static bool fisker_icc_0x35b_relay_active(void) {
   // Only block the OEM's 0x35B once openpilot has actually started sending its own copies
   // (seen flag), and only within the timeout since the last one. Without the seen gate a
   // zero-seeded timestamp would read as "recent" right after init and wrongly block.
-  return FK.icc_0x35b_tx_seen && (safety_get_ts_elapsed(safety_ts, FK.icc_0x35b_tx_last) < FISKER_ICC_RELAY_TIMEOUT_US);
+  return fisker_window_open(FK.icc_0x35b_tx_seen, FK.icc_0x35b_tx_last, FISKER_ICC_RELAY_TIMEOUT_US);
 }
 
 // (EPS_0x1C2 spoof panda plumbing was removed again after on-vehicle testing showed
@@ -149,7 +173,7 @@ static bool fisker_icc_0x35b_relay_active(void) {
 #define FISKER_LAT_RELAY_TIMEOUT_US 60000U
 
 static bool fisker_lat_relay_active(void) {
-  return safety_get_ts_elapsed(safety_ts, FK.lat_tx_last) < FISKER_LAT_RELAY_TIMEOUT_US;
+  return fisker_window_open(FK.lat_tx_active, FK.lat_tx_last, FISKER_LAT_RELAY_TIMEOUT_US);
 }
 
 // ---- 0x1D0 candidate substitution (race-free SecOC handover) --------------------
@@ -190,7 +214,8 @@ static bool fisker_cand_fresh(const FiskerCandidate *c) {
 }
 
 // The slot for a new candidate: the one already holding the same byte 4 + alive, else an
-// empty or stale one, else the oldest.
+// empty or stale one, else the oldest. (fisker_close_windows empties stale slots, so a candidate
+// never outlives the timer's wrap.)
 static FiskerCandidate *fisker_cand_slot(FiskerCandidate pool[64][FISKER_CAND_SLOTS], uint8_t byte4, uint8_t alive) {
   const uint32_t w = ((uint32_t)byte4 >> 2) & 0x3FU;
   FiskerCandidate *pick = NULL;
@@ -250,7 +275,7 @@ static const FiskerCandidate *fisker_cand_find(FiskerCandidate pool[64][FISKER_C
 }
 
 static bool fisker_cand_armed(void) {
-  return safety_get_ts_elapsed(safety_ts, FK.cand_last_rx) < FISKER_CAND_ARM_US;
+  return fisker_window_open(FK.cand_armed, FK.cand_last_rx, FISKER_CAND_ARM_US);
 }
 
 // Steering: raw CAN at 0.0625 deg/LSB, offset -780 deg. Raw 12480 == 0 deg.
@@ -339,7 +364,7 @@ static void fisker_track_emergency(const CANPacket_t *msg) {
 }
 
 static bool fisker_emergency_active(void) {
-  return FK.emergency_seen && (safety_get_ts_elapsed(safety_ts, FK.emergency_last) < FISKER_EMERGENCY_HOLD_US);
+  return fisker_window_open(FK.emergency_seen, FK.emergency_last, FISKER_EMERGENCY_HOLD_US);
 }
 
 static bool fisker_accel_step_ok(int accel, int ref) {
@@ -362,7 +387,7 @@ static void fisker_autospeed_modify(CANPacket_t *to_send) {
     if ((c != NULL) && c->ok) {
       int accel = fisker_get_accel(c->data);
       bool hydra_brakes_harder = (emitted < FISKER_ACCEL_HARD_BRAKE) && (emitted < (accel - FISKER_ACCEL_BRAKE_MARGIN));
-      bool resume = FK.accel_sub_seen && (safety_get_ts_elapsed(now, FK.accel_last_sub_ts) < FISKER_ACCEL_RESUME_US);
+      bool resume = fisker_window_open(FK.accel_sub_seen, FK.accel_last_sub_ts, FISKER_ACCEL_RESUME_US);
       if (!hydra_brakes_harder &&
           (fisker_accel_step_ok(accel, FK.accel_last_fwd) || (resume && fisker_accel_step_ok(accel, FK.accel_last_sub)))) {
         for (int i = 0; i < 8; i++) {
@@ -388,7 +413,11 @@ static void fisker_autospeed_modify(CANPacket_t *to_send) {
 // fisker_fwd_modify clears just those values on their way to the cluster while the episode
 // is "hideable": ACC failed for under FISKER_ACC_FAIL_TRANSIENT_US, or the car is out of a
 // forward gear. A failure that persists in D, a critical fault (SysFltWarnReq=2) and every
-// other ADAS warning still reach the cluster unchanged.
+// other ADAS warning still reach the cluster unchanged. So does a failure the ACC goes into
+// straight from engaged (Active, Override, the standstill holds): that is the ACC switching
+// itself off, not the blip a switch-off passes through after Deactivation (7/8). (After
+// Iguins' 52dca7e8: his route 000000fa went 3 -> 10 -> 7 -> 2 in a curve; Ben's Dec 23
+// shutdown went 3 -> 9 -> 0 -> 10. Both times the car's own warning was hidden.)
 #define FISKER_ACC_FAIL_TRANSIENT_US  1000000U   // ACC failure longer than this in D is real
 #define FISKER_ACC_TELLTALE_HIDE_US   1000000U   // telltale trails the failure by ~50 ms
 #define FISKER_ACC_TEXT_HIDE_US      15000000U   // "ACC fault" text can follow up to ~10.1 s later (route 82)
@@ -402,16 +431,23 @@ static void fisker_autospeed_modify(CANPacket_t *to_send) {
 #define FISKER_GO_PROMPT_CHIME        4U         // ADAS_ChimeReq Warning_light_amber
 static bool fisker_autospeed_on(void);
 
-static void fisker_update_acc_fault_filter(void) {
+static void fisker_update_acc_fault_filter(bool from_engaged) {
   uint32_t now = safety_ts;
   bool failing = (FK.adas_cc_state == 9) || (FK.adas_cc_state == 10);
   // Like carstate's debounce, the failure clock restarts outside a forward gear so the tail
   // after shifting back to D isn't counted as a persistent failure.
   if ((failing && !FK.acc_failing) || !FK.gear_forward) {
     FK.acc_fail_start = now;
+    FK.acc_fail_long = false;
   }
   FK.acc_failing = failing;
-  bool transient = failing && (safety_get_ts_elapsed(now, FK.acc_fail_start) < FISKER_ACC_FAIL_TRANSIENT_US);
+  // latched, so the timer's wrap can't make a long failure look transient again; a failure straight
+  // from engaged is the ACC switching itself off, real from the start
+  if (failing && FK.gear_forward &&
+      (from_engaged || (safety_get_ts_elapsed(now, FK.acc_fail_start) >= FISKER_ACC_FAIL_TRANSIENT_US))) {
+    FK.acc_fail_long = true;
+  }
+  bool transient = failing && !FK.acc_fail_long;
   if (!FK.gear_forward || transient) {
     FK.acc_fault_hideable = true;
     FK.acc_fault_hide_last = now;
@@ -424,7 +460,7 @@ static void fisker_update_acc_fault_filter(void) {
 }
 
 static bool fisker_acc_fault_hide_active(uint32_t window_us) {
-  return FK.acc_fault_hideable && (safety_get_ts_elapsed(safety_ts, FK.acc_fault_hide_last) < window_us);
+  return fisker_window_open(FK.acc_fault_hideable, FK.acc_fault_hide_last, window_us);
 }
 
 static uint8_t fisker_crc8_j1850(uint8_t data_id, const uint8_t *data, int len) {
@@ -463,9 +499,14 @@ static void fisker_update_bsd_filter(const CANPacket_t *msg) {
   bool failing = (bsd == 4U) || (dow == 4U) || (lca == 7U);
   if (failing && !FK.bsd_failing) {
     FK.bsd_fail_start = now;
+    FK.bsd_fail_long = false;
   }
   FK.bsd_failing = failing;
-  if (failing && (safety_get_ts_elapsed(now, FK.bsd_fail_start) < FISKER_BSD_FAIL_TRANSIENT_US)) {
+  // latched, so the timer's wrap can't make a long dropout look transient again
+  if (failing && (safety_get_ts_elapsed(now, FK.bsd_fail_start) >= FISKER_BSD_FAIL_TRANSIENT_US)) {
+    FK.bsd_fail_long = true;
+  }
+  if (failing && !FK.bsd_fail_long) {
     FK.bsd_hideable = true;
     FK.bsd_hide_last = now;
   } else if (failing) {
@@ -477,7 +518,7 @@ static void fisker_update_bsd_filter(const CANPacket_t *msg) {
 }
 
 static bool fisker_bsd_hide_active(uint32_t window_us) {
-  return FK.bsd_hideable && (safety_get_ts_elapsed(safety_ts, FK.bsd_hide_last) < window_us);
+  return fisker_window_open(FK.bsd_hideable, FK.bsd_hide_last, window_us);
 }
 
 static void fisker_filter_dash_warnings(CANPacket_t *to_send) {
@@ -589,7 +630,7 @@ static bool fisker_east_to_cancel(CANPacket_t *to_send) {
 
 // Autospeed switched on (FiskerAutospeed, live): the carcontroller says so at 10 Hz
 static bool fisker_autospeed_on(void) {
-  return FK.autospeed && FK.autospeed_on_seen && (safety_get_ts_elapsed(safety_ts, FK.autospeed_on_last) < FISKER_AUTOSPEED_ON_US);
+  return FK.autospeed && fisker_window_open(FK.autospeed_on_seen, FK.autospeed_on_last, FISKER_AUTOSPEED_ON_US);
 }
 
 // ---- Autospeed move-off tap (VCU_0x214, bus 0 -> ADAS only) ----
@@ -620,8 +661,8 @@ static bool fisker_go_tap_active(void) {
   uint32_t now = safety_ts;
   bool pulling = FK.accel_sub_seen && (safety_get_ts_elapsed(now, FK.accel_last_sub_ts) < FISKER_GO_TAP_FRESH_US) &&
                  (FK.accel_last_sub > FISKER_GO_TAP_ACCEL);
-  bool in_tap = FK.go_tap_seen && (safety_get_ts_elapsed(now, FK.go_tap_start) < FISKER_GO_TAP_US);
-  bool may_start = !FK.go_tap_seen || (safety_get_ts_elapsed(now, FK.go_tap_start) >= FISKER_GO_TAP_GAP_US);
+  bool in_tap = fisker_window_open(FK.go_tap_seen, FK.go_tap_start, FISKER_GO_TAP_US);
+  bool may_start = !fisker_window_open(FK.go_tap_seen, FK.go_tap_start, FISKER_GO_TAP_GAP_US);
   bool ok = fisker_autospeed_on() && safety.controls_allowed && !safety.brake_pressed && FK.gear_forward;
   if (ok && may_start && fisker_acc_holding() && pulling) {
     FK.go_tap_start = now;
@@ -879,6 +920,31 @@ static void fisker_fixup_adasis_meta(CANPacket_t *to_send) {
   }
 }
 
+// Shut every window that has run out (see fisker_window_close), and empty the stale candidates of one wire counter
+// of each pool (all 64 every 0.64 s). Run on each wheel-speed frame (0x115, 100 Hz).
+static void fisker_close_windows(void) {
+  fisker_window_close(&FK.icc_settings_active, FK.icc_settings_tx_last, FISKER_ICC_RELAY_TIMEOUT_US);
+  fisker_window_close(&FK.icc_0x35b_tx_seen, FK.icc_0x35b_tx_last, FISKER_ICC_RELAY_TIMEOUT_US);
+  fisker_window_close(&FK.lat_tx_active, FK.lat_tx_last, FISKER_LAT_RELAY_TIMEOUT_US);
+  fisker_window_close(&FK.cand_armed, FK.cand_last_rx, FISKER_CAND_ARM_US);
+  fisker_window_close(&FK.accel_sub_seen, FK.accel_last_sub_ts, FISKER_ACCEL_RESUME_US);
+  fisker_window_close(&FK.emergency_seen, FK.emergency_last, FISKER_EMERGENCY_HOLD_US);
+  fisker_window_close(&FK.autospeed_on_seen, FK.autospeed_on_last, FISKER_AUTOSPEED_ON_US);
+  fisker_window_close(&FK.go_tap_seen, FK.go_tap_start, FISKER_GO_TAP_GAP_US);
+  fisker_window_close(&FK.acc_fault_hideable, FK.acc_fault_hide_last, FISKER_ACC_TEXT_HIDE_US);
+  fisker_window_close(&FK.bsd_hideable, FK.bsd_hide_last, FISKER_BSD_TEXT_HIDE_US);
+  const uint32_t w = FK.sweep_row;
+  for (uint32_t i = 0U; i < FISKER_CAND_SLOTS; i++) {
+    if (!fisker_cand_fresh(&FK.cand[w][i])) {
+      FK.cand[w][i].used = false;
+    }
+    if (!fisker_cand_fresh(&FK.accel_cand[w][i])) {
+      FK.accel_cand[w][i].used = false;
+    }
+  }
+  FK.sweep_row = (uint8_t)((w + 1U) & 0x3FU);
+}
+
 static void fisker_rx_hook(const CANPacket_t *msg) {
   if (msg->bus == 0U) {
     // EPS_0x1C2: measured steering wheel angle (BE 16-bit @ start 23 -> bytes 2,3).
@@ -916,6 +982,7 @@ static void fisker_rx_hook(const CANPacket_t *msg) {
 
     // ESP_0x115: front-right wheel speed (BE 14-bit @ start 21) -> safety.vehicle_moving.
     if (msg->addr == 0x115U) {
+      fisker_close_windows();
       int whl_rf = ((msg->data[1] & 0x3FU) << 8) | msg->data[2];
       safety.vehicle_moving = whl_rf > 0;
     }
@@ -981,9 +1048,10 @@ static void fisker_rx_hook(const CANPacket_t *msg) {
   // must not disengage MADS while steering_mode_on_brake=Remain Active).
   // Its rx check is on bus 2, so it never gets here from another bus.
   if (msg->addr == 0x313U) {
+    bool was_engaged = fisker_cc_engaged(FK.adas_cc_state, true);
     FK.adas_cc_state = msg->data[4] & 0x0FU;
     fisker_update_cruise();
-    fisker_update_acc_fault_filter();
+    fisker_update_acc_fault_filter(was_engaged);
   }
 }
 
@@ -1051,9 +1119,11 @@ static bool fisker_tx_hook(const CANPacket_t *msg) {
     bool angle_ok = !steer_angle_cmd_checks(desired_angle, safety.controls_allowed || safety.controls_allowed_lateral, FISKER_STEERING_LIMITS);
     const FiskerCandidate *c = fisker_cand_store(FK.cand, msg, angle_ok);
     FK.cand_last_rx = c->rx_ts;
+    FK.cand_armed = true;
     // Candidates keep the lateral relay fresh too (they mean "we're steering"), so OEM's
     // 0x1C0 stays blocked bus 2 -> bus 0 while we inject our own 0x1C0.
     FK.lat_tx_last = c->rx_ts;
+    FK.lat_tx_active = true;
     tx = false;  // panda-internal: never transmit onto the radar link
   }
 
@@ -1078,6 +1148,7 @@ static bool fisker_tx_hook(const CANPacket_t *msg) {
   // whether the ICC's own 0x52A should still be blocked bus 0 -> bus 2.
   if (msg->addr == 0x52AU) {
     FK.icc_settings_tx_last = safety_ts;
+    FK.icc_settings_active = true;
     FK.icc_lka_setting_sent = msg->data[2] & 0x03U;  // ICC_LKASetting 17|2
   }
   // ICC_0x35B settings relay (bus 2): record the TX timestamp so the fwd_hook knows
@@ -1091,6 +1162,7 @@ static bool fisker_tx_hook(const CANPacket_t *msg) {
   // now handled by the candidate pool above, not a direct bus-0 TX.)
   if (msg->addr == 0x1C0U) {
     FK.lat_tx_last = safety_ts;
+    FK.lat_tx_active = true;
   }
 
   return tx;
@@ -1106,7 +1178,7 @@ static bool fisker_fwd_modify(CANPacket_t *to_send) {
   if ((to_send->addr == 0x214U) && (to_send->bus == 0U)) {
     uint8_t gear = to_send->data[3] & 0x0FU;
     FK.gear_forward = (gear == 4U) || (gear == 6U) || (gear == 7U);
-    fisker_update_acc_fault_filter();
+    fisker_update_acc_fault_filter(false);
     fisker_go_tap(to_send);
   }
   if ((to_send->addr == 0x1BAU) && (to_send->bus == 0U)) {
@@ -1212,11 +1284,13 @@ static safety_config fisker_init(uint16_t param) {
   FK.gear_forward = true;
   FK.acc_failing = false;
   FK.acc_fail_start = 0U;
+  FK.acc_fail_long = false;
   FK.acc_fault_hideable = false;
   FK.acc_fault_hide_last = 0U;
   FK.acc_fault_text_hiding = false;
   FK.bsd_failing = false;
   FK.bsd_fail_start = 0U;
+  FK.bsd_fail_long = false;
   FK.bsd_hideable = false;
   FK.bsd_hide_last = 0U;
   FK.bsd_text_hiding = false;
@@ -1246,6 +1320,8 @@ static safety_config fisker_init(uint16_t param) {
   FK.resume_up = true;
   // No candidates carry over from a previous safety mode init.
   FK.cand_last_rx = 0U;
+  FK.cand_armed = false;
+  FK.sweep_row = 0U;
   for (uint32_t w = 0U; w < 64U; w++) {
     for (uint32_t i = 0U; i < FISKER_CAND_SLOTS; i++) {
       FK.cand[w][i].used = false;
@@ -1266,6 +1342,7 @@ static safety_config fisker_init(uint16_t param) {
   // the OEM's first bus-0 frame can't race openpilot's spoof — openpilot is already
   // pushing 0x52A spoofs by the time safety mode starts.
   FK.icc_settings_tx_last = safety_ts;
+  FK.icc_settings_active = true;
   // Optional ICC_0x35B relay stays idle at init — the OEM's own 0x35B flows until
   // openpilot actually starts sending its overridden copy.
   FK.icc_0x35b_tx_last = 0U;
@@ -1273,6 +1350,7 @@ static safety_config fisker_init(uint16_t param) {
   // Lateral relay stays idle at init — carcontroller only starts TXing lateral
   // when MADS engages, and we want OEM 0x1D0/0x1C0 to flow through until then.
   FK.lat_tx_last = 0U;
+  FK.lat_tx_active = false;
 
   safety_config ret;
   if (FK.vcu_basic_cruise) {

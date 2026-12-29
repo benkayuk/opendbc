@@ -9,7 +9,7 @@ import unittest
 from opendbc.can import CANPacker
 from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.fisker.carstate import ACC_FAULT_DEBOUNCE_FRAMES, ACC_STARTUP_GRACE_FRAMES, CarState
+from opendbc.car.fisker.carstate import ACC_DROPOUT_FRAMES, ACC_FAULT_DEBOUNCE_FRAMES, ACC_STARTUP_GRACE_FRAMES, CarState
 from opendbc.car.fisker.interface import CarInterface
 from opendbc.car.fisker.values import CANBUS, CAR, DBC
 from opendbc.sunnypilot.car.fisker.values_ext import FiskerFlagsSP
@@ -355,6 +355,29 @@ class TestCarstate(unittest.TestCase):
     CS, parsers, packer = make_carstate()
     out = _feed_acc(CS, parsers, packer, [3] * 10 + [8] * 4 + [10] * 4 + [2] * 10)
     assert all(avail and not faulted for avail, faulted in out), out
+
+  @parameterized("states,dropped", [
+    ([3] * 10 + [10] * 6 + [7, 2] + [2] * 60, True),        # route 000000fa: ACC switched itself off in a curve
+    ([4] * 10 + [9] * 6 + [2] * 60, True),
+    ([3] * 10 + [8] * 4 + [10] * 4 + [2] * 60, False),       # North / East cancel
+    ([3] * 10 + [7] * 4 + [2] * 60, False),                   # brake
+    ([2] * 10 + [10] * 4 + [2] * 60, False),                  # a blip in Standby
+  ])
+  def test_acc_switching_itself_off(self, states, dropped):
+    # reported for ACC_DROPOUT_FRAMES from the update ACC fails straight from engaged, for sunnypilot's alert
+    CS, parsers, packer = make_carstate()
+    reported = []
+    for state in states:
+      frames = [packer.make_can_msg("ADAS_0x313", CANBUS.cam, {"ADAS_Sts_ACC_ICC": state}),
+                packer.make_can_msg("VCU_0x214", CANBUS.pt, {"VCU_GearSig": 4})]
+      for cp in parsers.values():
+        cp.update([(0, frames)])
+      _, ret_sp = CS.update(parsers)
+      reported.append(ret_sp.accDroppedOut)
+    if dropped:
+      assert reported == [False] * 10 + [True] * ACC_DROPOUT_FRAMES + [False] * (len(states) - 10 - ACC_DROPOUT_FRAMES)
+    else:
+      assert not any(reported)
 
   @parameterized("failure_state", [9, 10])
   def test_persistent_failure_is_a_fault(self, failure_state):

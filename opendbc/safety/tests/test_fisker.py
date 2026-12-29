@@ -10,6 +10,12 @@ ICC_FRAME = bytes.fromhex("BE2026A043008220")
 TIMEOUT_US = 500_000
 
 
+def _wheel_speed(safety, n=1):
+  """ESP_0x115 frames (100 Hz on the car): each one shuts the windows that have run out (fisker_close_windows)."""
+  for _ in range(n):
+    safety.safety_rx_hook(libsafety_py.make_CANPacket(0x115, 0, bytes(8)))
+
+
 class TestFiskerIccSettings(unittest.TestCase):
   """ICC_0x52A: openpilot re-sends the ICC's frame on bus 2; panda drops the ICC's original
   (bus 0 -> 2) only while openpilot's copies keep arriving."""
@@ -66,6 +72,16 @@ class TestFiskerIccSettings(unittest.TestCase):
     # resumes blocking as soon as openpilot sends again
     self.assertTrue(self._tx(2))
     self.assertEqual(self._fwd(0), -1)
+
+  def test_timer_wrap_does_not_block_again(self):
+    # 2^32 us (71.6 min) after openpilot's last copy, the 32-bit timer is back just past it
+    self.safety.set_timer(1_000_000)
+    self.assertTrue(self._tx(2))
+    self.safety.set_timer(1_000_000 + TIMEOUT_US)
+    self.assertEqual(self._fwd(0), 2)
+    _wheel_speed(self.safety)
+    self.safety.set_timer((1_000_000 + 2**32 + 1000) % 2**32)
+    self.assertEqual(self._fwd(0), 2)
 
   def test_window_restarts_on_safety_mode_init(self):
     self.safety.set_timer(2 * TIMEOUT_US)
@@ -439,6 +455,16 @@ class TestFiskerHooks(unittest.TestCase):
     self.safety.set_timer(1_000_000 + self.LAT_RELAY_TIMEOUT_US - 1)
     self.assertEqual(self.safety.safety_fwd_hook(2, 0x1C0), -1)
     self.safety.set_timer(1_000_000 + self.LAT_RELAY_TIMEOUT_US)
+    self.assertEqual(self.safety.safety_fwd_hook(2, 0x1C0), 0)
+
+  def test_oem_lateral_activation_not_blocked_after_timer_wrap(self):
+    self.safety.set_timer(1_000_000)
+    self.assertTrue(self._tx(0x1C0, bytearray(8)))
+    self.safety.set_timer(1_000_000 + self.LAT_RELAY_TIMEOUT_US)
+    self.assertEqual(self.safety.safety_fwd_hook(2, 0x1C0), 0)
+    _wheel_speed(self.safety)
+    # 2^32 us (71.6 min) on, the 32-bit timer is back just past our last 0x1C0
+    self.safety.set_timer((1_000_000 + 2**32 + 1000) % 2**32)
     self.assertEqual(self.safety.safety_fwd_hook(2, 0x1C0), 0)
 
   def test_no_direct_accel(self):

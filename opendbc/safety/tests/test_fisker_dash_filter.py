@@ -30,6 +30,12 @@ def _0x317(text=0, telltale=0, chime=0, alive=5):
   return d
 
 
+def _wheel_speed(safety, n=1):
+  """ESP_0x115 frames (100 Hz on the car): each one shuts the windows that have run out (fisker_close_windows)."""
+  for _ in range(n):
+    safety.safety_rx_hook(libsafety_py.make_CANPacket(0x115, 0, bytes(8)))
+
+
 class TestFiskerDashFilter(unittest.TestCase):
   def setUp(self):
     self.safety = libsafety_py.libsafety
@@ -117,9 +123,31 @@ class TestFiskerDashFilter(unittest.TestCase):
     # the disengagement chime isn't a fault chime
     self.assertEqual(self._warn(text=ACC_TEXT, chime=DISENGAGE_CHIME), (0, 0, DISENGAGE_CHIME))
 
+  def test_acc_switching_itself_off_shows(self):
+    # route 000000fa (Dec 22): 3 -> 10 -> 7 -> 2 in a curve, no pedal or button. The car's own warning shows.
+    for engaged in (3, 4, 5, 6, 11):
+      with self.subTest(engaged=engaged):
+        self.setUp()
+        self._gear(GEAR_D)
+        self._acc(engaged)
+        self._advance(20_000)
+        self._acc(10)
+        self._advance(100_000)
+        self.assertEqual(self._warn(text=ACC_TEXT, telltale=1, chime=FAULT_CHIME), (ACC_TEXT, 1, FAULT_CHIME))
+        self._acc(7)
+        self._acc(2)
+        self._advance(400_000)
+        self.assertEqual(self._warn(text=ACC_TEXT, chime=FAULT_CHIME), (ACC_TEXT, 0, FAULT_CHIME))
+        # the next cancel's blip is hidden again
+        self._advance(2_000_000)
+        self._cancel()
+        self._advance(20_000)
+        self.assertEqual(self._warn(text=ACC_TEXT, telltale=1, chime=FAULT_CHIME), (0, 0, 0))
+
   def test_persistent_failure_in_drive_shows(self):
     self._gear(GEAR_D)
     self._acc(3)
+    self._acc(8)
     self._acc(10)
     self.assertEqual(self._warn(text=ACC_TEXT, telltale=1), (0, 0, 0))
     for _ in range(11):
@@ -129,6 +157,29 @@ class TestFiskerDashFilter(unittest.TestCase):
     # ACC recovering doesn't make the same fault hideable again
     self._acc(2)
     self.assertEqual(self._warn(text=ACC_TEXT, telltale=1), (ACC_TEXT, 1, 0))
+
+  def test_timer_wrap_keeps_persistent_failure_shown(self):
+    self._gear(GEAR_D)
+    self._acc(10)
+    start = self.t
+    for _ in range(11):
+      self._advance(100_000)
+      self._acc(10)
+    self.assertEqual(self._warn(text=ACC_TEXT, telltale=1), (ACC_TEXT, 1, 0))
+    # still failing 2^32 us (71.6 min) on, with the 32-bit timer back just past the failure's start
+    self.safety.set_timer((start + 2**32 + 100_000) % 2**32)
+    self._acc(10)
+    self.assertEqual(self._warn(text=ACC_TEXT, telltale=1), (ACC_TEXT, 1, 0))
+
+  def test_timer_wrap_does_not_reopen_hide_window(self):
+    self._gear(GEAR_D)
+    self._cancel()
+    blip = self.t - 40_000
+    self._advance(16_000_000)   # past FISKER_ACC_TEXT_HIDE_US (15 s)
+    self.assertEqual(self._warn(text=ACC_TEXT, telltale=1, chime=FAULT_CHIME), (ACC_TEXT, 1, FAULT_CHIME))
+    _wheel_speed(self.safety)
+    self.safety.set_timer((blip + 2**32 + 1000) % 2**32)
+    self.assertEqual(self._warn(text=ACC_TEXT, telltale=1, chime=FAULT_CHIME), (ACC_TEXT, 1, FAULT_CHIME))
 
   def test_out_of_forward_gear_hidden(self):
     for gear in (GEAR_R, GEAR_P, GEAR_N):
@@ -192,6 +243,16 @@ class TestFiskerGoPromptFilter(unittest.TestCase):
     self._autospeed_on()
     self._acc(11)
     self.assertEqual(self._warn(15, 4), (0, 0))
+
+  def test_timer_wrap_does_not_switch_autospeed_back_on(self):
+    self._autospeed_on()
+    self._acc(11)
+    self.safety.set_timer(1_000_000 + 600_000)
+    self.assertEqual(self._warn(15, 4), (15, 4), "Autospeed's on-signal ran out")
+    _wheel_speed(self.safety)
+    # 2^32 us (71.6 min) on, the 32-bit timer is back just past the last on-signal
+    self.safety.set_timer((1_000_000 + 2**32 + 1000) % 2**32)
+    self.assertEqual(self._warn(15, 4), (15, 4))
 
   def test_kept_otherwise(self):
     self._acc(11)
