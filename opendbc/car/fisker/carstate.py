@@ -17,6 +17,8 @@ from opendbc.car.fisker.values import (
   HOD_AFTER_TAKEOVER,
   HOD_HANDS_ON_HOLD,
   HOD_STALE,
+  LANE_CHANGE_TAKEOVER_MIN_SPEED,
+  LANE_CHANGE_TAKEOVER_TORQUE,
   OVERRIDE_HANDS_OFF_TORQUE,
   OVERRIDE_HANDS_OFF_TRIP_FRAMES,
   OVERRIDE_HANDS_ON_TORQUE,
@@ -330,6 +332,7 @@ class CarState(CarStateBase):
     self._handback_quiet_frames = 0        # updates in a row with light torque and a still wheel
     self._takeover_while_steering = False  # this takeover began with steering on and no turn signal
     self._blinker_on = False               # turn signal as of the last update
+    self._blinker_dir = 0                  # 1 left, -1 right, 0 neither or both, as of the last update
     self.waiting_for_hands_off = False     # the takeover is held only because the hands are still on the wheel
     # Hands-on wheel sensor (0x387): hands_on_wheel / hands_off_wheel are both False with no fresh reading
     self.hands_on_wheel = False
@@ -527,6 +530,10 @@ class CarState(CarStateBase):
     wheel_still = abs(wheel_rate) < OVERRIDE_RELEASE_MAX_RATE
     hands_off_torque = max(self.override_torque, OVERRIDE_HANDS_OFF_TORQUE)
     trip_torque = min(self.override_torque, OVERRIDE_HANDS_ON_TORQUE) if self.hands_on_wheel else self.override_torque
+    # A lane-change nudge (turn signal on at speed, pushing the way it points) takes more to take over, so the push
+    # that starts the lane change doesn't also hand the wheel over. See LANE_CHANGE_TAKEOVER_TORQUE.
+    if self._blinker_dir and ret.vEgo > LANE_CHANGE_TAKEOVER_MIN_SPEED and ret.steeringTorque * self._blinker_dir > 0:
+      trip_torque = max(trip_torque, LANE_CHANGE_TAKEOVER_TORQUE)
     self._torque_override_trip_frames_hands_off = self._torque_override_trip_frames_hands_off + 1 if tq > hands_off_torque else 0
     # Only a takeover from sunnypilot's own steering waits. Steering switched on with a hand on the wheel starts
     # at once, and with a turn signal on the push is a lane-change nudge that sunnypilot should carry on from.
@@ -641,6 +648,7 @@ class CarState(CarStateBase):
     ret.leftBlinker, ret.rightBlinker = self.update_blinker_from_lamp(BLINKER_HOLD_FRAMES, bool(bcm335["BCM_LeTrunLampOutpCmd"]),
                                                                       bool(bcm335["BCM_RiTrunLampOutpCmd"]))
     self._blinker_on = ret.leftBlinker or ret.rightBlinker
+    self._blinker_dir = int(ret.leftBlinker) - int(ret.rightBlinker)
 
     # ---- Blind spot monitoring ----
     # BSM is authored by the OEM ADAS module on the cam-side bus (Bus.cam = bus 2).

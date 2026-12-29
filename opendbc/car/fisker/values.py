@@ -319,6 +319,15 @@ OVERRIDE_HANDS_ON_TORQUE = 1.0        # Nm
 # the "initial fight". A bump's spike is shorter than this, and with hands on a false trip costs little.
 OVERRIDE_HANDS_ON_TRIP_FRAMES = 5     # ~0.05 s
 
+# Lane-change nudge: with one turn signal on above LANE_CHANGE_TAKEOVER_MIN_SPEED, a push the way it points
+# starts sunnypilot's lane change at STEER_THRESHOLD, but the hands-on takeover at 1.0 Nm left almost no room
+# between the two, so a normal nudge often handed the wheel over instead (Ben, 2026-12-29). For that push the
+# takeover waits for LANE_CHANGE_TAKEOVER_TORQUE (or the OceanScape takeover slider, if set higher); the give
+# keeps the wheel yielding under the hand meanwhile. A push against the signal, at lower speed (junctions,
+# roundabouts) or with no signal (or hazards) keeps the normal takeover.
+LANE_CHANGE_TAKEOVER_TORQUE = 2.0          # Nm
+LANE_CHANGE_TAKEOVER_MIN_SPEED = 17.9      # m/s (~40 mph)
+
 # Steering give: with hands on the wheel, torque past STEER_GIVE_DEADBAND moves the commanded angle
 # the way the driver pushes, STEER_GIVE_RATE deg/s per Nm over the deadband, so the wheel yields
 # under the hand instead of holding rigidly until the takeover trips. The offset fades back to the
